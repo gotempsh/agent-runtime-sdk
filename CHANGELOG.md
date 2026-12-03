@@ -7,6 +7,13 @@ Versioning and Keep a Changelog conventions.
 
 ### Fixed
 
+- A Claude turn in which a queued message was read now failed after Claude had
+  answered: the stopped step's own result (`error_during_execution`,
+  `terminal_reason: aborted_tools` or `aborted_streaming`) stayed as the turn's
+  failure, which also ended the process and its background work. The stopped
+  step no longer fails the turn. Provider failures, and an abort the host did
+  not ask for, still do.
+
 - A Claude turn carrying `harness_options.permission_ask_tools` was refused as
   an unadvertised control before it started. Host-owned Claude options
   (`permission_ask_tools`, `context_breakdown`) now pass request validation;

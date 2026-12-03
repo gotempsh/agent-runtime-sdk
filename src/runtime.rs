@@ -8211,14 +8211,38 @@ mod tests {
 
     #[test]
     fn host_owned_claude_options_pass_without_a_control_group() {
-        assert!(host_owned_option(Provider::Claude, "permission_ask_tools", "CronCreate,ScheduleWakeup"));
-        assert!(host_owned_option(Provider::Claude, "context_breakdown", "true"));
-        assert!(host_owned_option(Provider::Claude, "context_breakdown", "false"));
+        assert!(host_owned_option(
+            Provider::Claude,
+            "permission_ask_tools",
+            "CronCreate,ScheduleWakeup"
+        ));
+        assert!(host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "true"
+        ));
+        assert!(host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "false"
+        ));
         // A value the adapter would not understand still fails validation.
-        assert!(!host_owned_option(Provider::Claude, "context_breakdown", "yes"));
+        assert!(!host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "yes"
+        ));
         // Only Claude has them, and nothing else is waved through.
-        assert!(!host_owned_option(Provider::Codex, "permission_ask_tools", "x"));
-        assert!(!host_owned_option(Provider::Codex, "context_breakdown", "true"));
+        assert!(!host_owned_option(
+            Provider::Codex,
+            "permission_ask_tools",
+            "x"
+        ));
+        assert!(!host_owned_option(
+            Provider::Codex,
+            "context_breakdown",
+            "true"
+        ));
         assert!(!host_owned_option(Provider::Claude, "made_up", "true"));
     }
 
