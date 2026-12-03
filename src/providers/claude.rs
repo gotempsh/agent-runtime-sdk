@@ -1931,16 +1931,7 @@ impl AgentAdapter for Claude {
                 // A control acknowledgement is not evidence that a result's
                 // error was caused by interruption. Preserve provider failures.
                 let requested_interrupt = std::mem::take(&mut native.read_now_interrupt);
-                let interrupted = requested_interrupt
-                    && value
-                        .get("errors")
-                        .and_then(Value::as_array)
-                        .is_some_and(|errors| {
-                            !errors.is_empty()
-                                && errors
-                                    .iter()
-                                    .all(|error| error.as_str() == Some("interrupted"))
-                        });
+                let interrupted = requested_interrupt && ended_by_interrupt(&value);
                 let failed =
                     !interrupted && value.get("is_error").and_then(Value::as_bool) == Some(true);
                 if interrupted {
@@ -3631,6 +3622,37 @@ fn bounded_note(reason: &str) -> String {
 /// `[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null`.
 /// It is Claude's own debug record, not an explanation.
 const CLAUDE_EDE_DIAGNOSTIC: &str = "[ede_diagnostic]";
+
+/// Whether a result only says its exchange was cut short by an interrupt.
+///
+/// Claude Code ends an interrupted exchange with `error_during_execution`,
+/// its debug line as the error and `terminal_reason: "aborted_streaming"` or
+/// `"aborted_tools"`. Its `errors` can also list unrelated lines the CLI
+/// logged meanwhile, so the reason decides whenever there is one; a provider
+/// failure carries its own (`api_error`, `model_error`, ...) or none.
+fn ended_by_interrupt(result: &Value) -> bool {
+    if let Some(reason) = result.get("terminal_reason").and_then(Value::as_str) {
+        return matches!(reason, "aborted_streaming" | "aborted_tools");
+    }
+    result
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            !errors.is_empty()
+                && errors.iter().filter_map(Value::as_str).count() == errors.len()
+                && errors.iter().filter_map(Value::as_str).all(|error| {
+                    let error = error.trim();
+                    error == "interrupted"
+                        || error
+                            .strip_prefix(CLAUDE_EDE_DIAGNOSTIC)
+                            .is_some_and(|fields| {
+                                fields
+                                    .split_whitespace()
+                                    .any(|field| field == "result_type=user")
+                            })
+                })
+        })
+}
 
 /// What a failed result's `errors` should say: the first real error, or, when
 /// Claude's debug line is all there is, what it means in words (the line
@@ -6628,6 +6650,125 @@ setTimeout(() => {
             peek_native_state(&state).unwrap().own_commands["same"],
             "started"
         );
+    }
+
+    /// Frames Claude Code 2.1.334 sends when a queued message is read now: the
+    /// interrupted exchange ends as a failed result, then the queued message
+    /// is answered in the same turn.
+    const READ_NOW_INTERRUPTED_RESULT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"tool_use","terminal_reason":"aborted_tools","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"]}"#;
+
+    /// A retained turn working on its prompt, with `waiting` queued and asked
+    /// to be read now.
+    fn turn_reading_waiting_message_now(adapter: &Claude) -> (AdapterState, String) {
+        let (mut state, prompt) = retained_turn_with_prompt(adapter);
+        adapter
+            .parse_line(&lifecycle(&prompt, "started"), &mut state)
+            .unwrap();
+        adapter
+            .encode_identified_input(Some("waiting"), "read this now", &mut state)
+            .unwrap();
+        adapter
+            .parse_line(&lifecycle("waiting", "queued"), &mut state)
+            .unwrap();
+        adapter
+            .encode_input_control("waiting", false, &mut state)
+            .unwrap()
+            .unwrap();
+        (state, prompt)
+    }
+
+    #[test]
+    fn a_message_read_now_is_answered_in_a_turn_that_succeeds() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = turn_reading_waiting_message_now(&adapter);
+        let mut feed = |line: &str| adapter.parse_line(line, &mut state).unwrap();
+        assert!(!feed(READ_NOW_INTERRUPTED_RESULT).terminal);
+        feed(&lifecycle(&prompt, "cancelled"));
+        feed(&lifecycle("waiting", "started"));
+        feed(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Fixed. All done."}}}"#,
+        );
+        feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"Fixed. All done."}"#,
+        );
+        assert!(feed(&lifecycle("waiting", "completed")).terminal);
+        assert!(state.terminal_failure.is_none());
+        assert_eq!(state.result.status, RunStatus::Succeeded);
+        assert!(state.result.text.ends_with("Fixed. All done."));
+    }
+
+    #[test]
+    fn a_message_read_now_keeps_background_work_for_the_next_turn() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = turn_reading_waiting_message_now(&adapter);
+        for line in [
+            READ_NOW_INTERRUPTED_RESULT.to_owned(),
+            lifecycle(&prompt, "cancelled"),
+            lifecycle("waiting", "started"),
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Watch CI"}]}"#.to_owned(),
+            r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Watching."}"#.to_owned(),
+            lifecycle("waiting", "completed"),
+        ] {
+            adapter.parse_line(&line, &mut state).unwrap();
+        }
+        assert!(adapter.retained_handoff_ready(&state));
+        assert!(adapter.retained_background_work(&state));
+    }
+
+    #[test]
+    fn an_interrupt_is_told_from_a_provider_failure_by_why_the_exchange_ended() {
+        // (result fields, whether the turn keeps a failure)
+        for (fields, failed) in [
+            // A line the CLI logged meanwhile does not turn it into a failure.
+            (
+                r#""terminal_reason":"aborted_streaming","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null","Error: logged meanwhile"]"#,
+                false,
+            ),
+            // CLIs that report no reason.
+            (
+                r#""errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]"#,
+                false,
+            ),
+            (
+                r#""errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null","API Error: 529 Overloaded"]"#,
+                true,
+            ),
+            (
+                r#""errors":["[ede_diagnostic] result_type=assistant last_content_type=none stop_reason=max_tokens"]"#,
+                true,
+            ),
+            (r#""errors":[]"#, true),
+            // The exchange failed by itself before the interrupt reached it.
+            (
+                r#""terminal_reason":"api_error","errors":["interrupted"]"#,
+                true,
+            ),
+        ] {
+            let adapter = Claude::default();
+            let (mut state, _) = turn_reading_waiting_message_now(&adapter);
+            adapter
+                .parse_line(
+                    &format!(
+                        r#"{{"type":"result","subtype":"error_during_execution","is_error":true,{fields}}}"#
+                    ),
+                    &mut state,
+                )
+                .unwrap();
+            assert_eq!(state.terminal_failure.is_some(), failed, "{fields}");
+        }
+    }
+
+    #[test]
+    fn an_aborted_exchange_nobody_interrupted_still_fails() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = retained_turn_with_prompt(&adapter);
+        adapter
+            .parse_line(&lifecycle(&prompt, "started"), &mut state)
+            .unwrap();
+        adapter
+            .parse_line(READ_NOW_INTERRUPTED_RESULT, &mut state)
+            .unwrap();
+        assert!(state.terminal_failure.is_some());
     }
 
     #[test]
