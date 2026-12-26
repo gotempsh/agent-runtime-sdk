@@ -807,6 +807,11 @@ impl ParkedOutput {
             if declined_request && is_interaction_request(&event) {
                 continue;
             }
+            // A report answers the turn that asked, which is over; the next
+            // turn asks for its own if it wants one.
+            if matches!(event, TurnEvent::ContextBreakdown { .. }) {
+                continue;
+            }
             if self.events.len() >= MAX_PARKED_EVENTS {
                 if let Some(oldest) = self
                     .events
