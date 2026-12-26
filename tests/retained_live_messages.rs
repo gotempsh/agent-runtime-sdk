@@ -143,6 +143,7 @@ def run(uuid,prompt):
  if prompt=='work':
   foreground(uuid);return
  result('reply:'+prompt);lifecycle(uuid,'completed')
+ log('replied',prompt=prompt)
 def worker():
  while True:
   with WORK:
@@ -372,17 +373,33 @@ impl Fixture {
     }
 
     async fn wait_for_prompt(&self, prompt: &str) {
+        self.wait_for_prompt_event("prompt", prompt).await;
+    }
+
+    /// Wait until Claude has answered `prompt`, before ending background work
+    /// whose follow-up the same turn should carry: work that ends before the
+    /// answer leaves its follow-up to a later turn.
+    async fn wait_for_reply(&self, prompt: &str) {
+        self.wait_for_prompt_event("replied", prompt).await;
+    }
+
+    async fn wait_for_prompt_event(&self, kind: &str, prompt: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !self
                 .events()
                 .iter()
-                .any(|v| v["kind"] == "prompt" && v["prompt"] == prompt)
+                .any(|v| v["kind"] == kind && v["prompt"] == prompt)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("fixture never started {prompt}: {:?}", self.events()));
+        .unwrap_or_else(|_| {
+            panic!(
+                "fixture never logged {kind} for {prompt}: {:?}",
+                self.events()
+            )
+        });
     }
 
     async fn wait_for_log(&self, kind: &str) {
@@ -581,7 +598,7 @@ async fn interrupting_stops_foreground_work_and_keeps_background_work() {
     // which also inherits its completion and the parent's answer to it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let next = f.start("two", "second").await;
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     f.release("bg-release");
     let (events, result) = next.finish().await;
     let text = result.unwrap().text;
@@ -741,7 +758,7 @@ async fn switching_model_effort_and_permission_keeps_background_work() {
         .start_input(input)
         .await
         .expect("the switch keeps the process");
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     assert_eq!(f.logged("bg-finished"), 0, "the subagent is still running");
     f.release("bg-release");
     let (events, result) = next.finish().await;
@@ -796,7 +813,7 @@ async fn switching_fast_mode_keeps_background_work() {
         .start_input(input)
         .await
         .expect("Fast mode switches in the live process");
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     assert_eq!(f.logged("bg-finished"), 0, "the subagent is still running");
     f.release("bg-release");
     let (events, result) = next.finish().await;
@@ -835,7 +852,7 @@ async fn leaving_ultracode_keeps_background_work() {
         .start_input(input)
         .await
         .expect("ultracode switches off in the live process");
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     assert_eq!(f.logged("bg-finished"), 0, "the subagent is still running");
     f.release("bg-release");
     let (events, result) = next.finish().await;
@@ -931,7 +948,7 @@ async fn keep_background_work_defers_what_needs_a_new_process() {
         .start_input(input)
         .await
         .expect("the turn runs on the settings the process has");
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     assert_eq!(f.logged("bg-finished"), 0, "the subagent is still running");
     f.release("bg-release");
     let (events, result) = next.finish().await;
@@ -985,7 +1002,7 @@ async fn keep_background_work_defers_going_back_to_the_default_model_and_effort(
         .start_input(input)
         .await
         .expect("the turn runs on the model and effort the process has");
-    f.wait_for_prompt("second").await;
+    f.wait_for_reply("second").await;
     assert_eq!(f.logged("bg-finished"), 0, "the subagent is still running");
     f.release("bg-release");
     let (events, result) = next.finish().await;
@@ -1088,7 +1105,7 @@ async fn a_refused_switch_keeps_background_work() {
     // again in full.
     fs::remove_file(f.dir.path().join("refuse-settings")).unwrap();
     let next = f.start("three", "third").await;
-    f.wait_for_prompt("third").await;
+    f.wait_for_reply("third").await;
     f.release("bg-release");
     let (events, result) = next.finish().await;
     assert!(result.unwrap().text.contains("reply:third"));

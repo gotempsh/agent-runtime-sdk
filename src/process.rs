@@ -235,7 +235,11 @@ impl ProcessScope {
         // Bounded rescans catch children forked during cleanup. No persistent
         // process list, global environment mutation or watcher is required.
         for _ in 0..3 {
-            let mut snapshot = System::new();
+            // Only a platform without process inspection refuses this; there is
+            // nothing to scan then.
+            let Ok(mut snapshot) = System::new() else {
+                break;
+            };
             snapshot.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
             let candidates: Vec<_> = snapshot
                 .processes()
@@ -249,7 +253,9 @@ impl ProcessScope {
             for (pid, started) in candidates {
                 // Re-read ownership immediately before signalling. Never kill
                 // from a stale PID list, or infer ownership from a name/PPID.
-                let mut current = System::new();
+                let Ok(mut current) = System::new() else {
+                    break;
+                };
                 current.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh);
                 if let Some(process) = current.process(pid) {
                     if process.start_time() == started && process.environ().contains(&self.0) {
@@ -648,7 +654,7 @@ mod tests {
             }
         }
         fn alive(pid: u32) -> bool {
-            let mut system = System::new();
+            let mut system = System::new().expect("process inspection");
             system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
                 true,

@@ -631,7 +631,7 @@ fn connection_identity(target: &ExecutionTargetRequest) -> ConnectionIdentity {
                     authentication,
                     known_hosts_file
                         .as_deref()
-                        .map_or_else(Default::default, |path| path.to_string_lossy()),
+                        .map_or_default(|path| path.to_string_lossy()),
                     accept_new_host_key,
                 )
             };
