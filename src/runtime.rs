@@ -8555,6 +8555,7 @@ mod tests {
             tool_name: "Bash".to_owned(),
             input: serde_json::json!({}),
             description: None,
+            reason: None,
         })
     }
 
@@ -9844,6 +9845,7 @@ mod tests {
                     tool_name: "shell".into(),
                     input: Value::Null,
                     description: None,
+                    reason: None,
                 };
                 Ok(AdapterOutput {
                     events: vec![TurnEvent::ApprovalRequested(approval.clone())],

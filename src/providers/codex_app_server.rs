@@ -1411,6 +1411,7 @@ fn server_request(
                 tool_name: approval_tool_name(method).to_string(),
                 description: Some(describe_approval(method, &params)),
                 input: params,
+                reason: None,
             };
             output
                 .events
@@ -2044,6 +2045,7 @@ fn mcp_tool_approval(id: &Value, params: &Value) -> Option<ApprovalRequest> {
             .get("tool_params")
             .cloned()
             .unwrap_or_else(|| json!({})),
+        reason: None,
     })
 }
 

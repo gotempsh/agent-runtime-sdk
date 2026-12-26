@@ -14,14 +14,14 @@ use crate::{
     AccountUsageWindow, AccountUsageWindowKind, AdapterOutput, AgentAdapter, AgentTask,
     AgentTaskActivity, AgentTaskActivityKind, AgentTaskUsage, AgentTranscriptEntry, AgentWorkflow,
     AgentWorkflowAgent, AgentWorkflowAgentState, AgentWorkflowPhase, ApprovalDecision,
-    ApprovalRequest, AuthenticationProbeSpec, AutoCompactionPolicy, CatalogProbeSpec, CommandSpec,
-    CompactionTrigger, ContextCompaction, ContextWindowUsage, HarnessAuthentication,
-    HarnessCatalogStatus, HarnessControlGroup, HarnessControlKind, HarnessControlOption,
-    HarnessModel, HarnessModelCatalog, HarnessReasoningEffort, InteractionRequest,
-    LaunchContextCapabilities, McpServerConfig, PermissionMode, PermissionSupport, Provider,
-    ProviderReadiness, ProviderTerminalFailure, QuestionAnswer, QuestionRequest, Result, RunStatus,
-    RuntimeError, ToolCallStatus, ToolImage, TransportExitStatus, TurnCapabilities, TurnEvent,
-    TurnRequest, Usage,
+    ApprovalReason, ApprovalRequest, AuthenticationProbeSpec, AutoCompactionPolicy,
+    CatalogProbeSpec, CommandSpec, CompactionTrigger, ContextCompaction, ContextWindowUsage,
+    HarnessAuthentication, HarnessCatalogStatus, HarnessControlGroup, HarnessControlKind,
+    HarnessControlOption, HarnessModel, HarnessModelCatalog, HarnessReasoningEffort,
+    InteractionRequest, LaunchContextCapabilities, McpServerConfig, PermissionMode,
+    PermissionSupport, Provider, ProviderReadiness, ProviderTerminalFailure, QuestionAnswer,
+    QuestionRequest, Result, RunStatus, RuntimeError, ToolCallStatus, ToolImage,
+    TransportExitStatus, TurnCapabilities, TurnEvent, TurnRequest, Usage,
 };
 
 const CLAUDE_STATE_KEY: &str = "claude.native_tasks";
@@ -1902,6 +1902,7 @@ impl AgentAdapter for Claude {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         input,
+                        reason: approval_reason(&value),
                     };
                     output.events.push(if tool_name == "ExitPlanMode" {
                         TurnEvent::PlanApprovalRequested(request.clone())
@@ -3006,6 +3007,26 @@ fn translate_system_task(
     } else {
         translate_system_task_frame(value, native, output);
     }
+}
+
+/// Why Claude Code asked, from a `can_use_tool` request. `None` when it gave no
+/// reason, as older versions do.
+fn approval_reason(frame: &Value) -> Option<ApprovalReason> {
+    let text = |key: &str| {
+        frame
+            .get("request")
+            .and_then(|request| request.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(bounded)
+    };
+    let reason = ApprovalReason {
+        kind: text("decision_reason_type"),
+        code: text("decision_reason_code"),
+        text: text("decision_reason"),
+    };
+    (reason != ApprovalReason::default()).then_some(reason)
 }
 
 /// Apply a native frame with any retired identity temporarily available for enrichment.
@@ -4845,6 +4866,43 @@ setTimeout(() => {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn an_approval_says_why_claude_asked() {
+        let adapter = Claude::default();
+        let ask = |request: Value| {
+            let frame = json!({"type": "control_request", "request_id": "ask", "request": request});
+            let output = adapter
+                .parse_line(&frame.to_string(), &mut AdapterState::default())
+                .unwrap();
+            match output.interaction {
+                Some(InteractionRequest::Approval { request, .. }) => request.reason,
+                other => panic!("expected an approval, got {other:?}"),
+            }
+        };
+        let reason = ask(json!({
+            "tool_name": "Bash",
+            "input": {"command": "ls"},
+            "decision_reason_type": "classifier",
+            "decision_reason_code": "classifier_transcript_too_long",
+            "decision_reason": "The conversation is too long to check.",
+        }))
+        .expect("a reason");
+        assert_eq!(reason.kind.as_deref(), Some("classifier"));
+        assert_eq!(
+            reason.code.as_deref(),
+            Some("classifier_transcript_too_long")
+        );
+        assert_eq!(
+            reason.text.as_deref(),
+            Some("The conversation is too long to check.")
+        );
+        assert_eq!(
+            ask(json!({"tool_name": "Bash", "input": {}, "decision_reason": " "})),
+            None,
+            "a version that gives no reason"
+        );
     }
 
     #[test]

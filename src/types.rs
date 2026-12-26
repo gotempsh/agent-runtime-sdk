@@ -1382,6 +1382,27 @@ pub struct ApprovalRequest {
     pub input: Value,
     /// Optional human-readable description.
     pub description: Option<String>,
+    /// Why the provider asked instead of deciding by itself, when it said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApprovalReason>,
+}
+
+/// Why a provider asked for an approval, in the provider's own terms.
+///
+/// Every field is provider-native and may gain values, so applications should
+/// treat an unknown one as "no known reason". The text is for display only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalReason {
+    /// Which component asked, such as Claude Code's `classifier` or `rule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// A narrower provider code, such as `classifier_transcript_too_long`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The provider's explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Question requested by an adapter.

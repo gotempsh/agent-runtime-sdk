@@ -110,7 +110,7 @@ pub use types::{
     AccountCredits, AccountUsageReport, AccountUsageSnapshot, AccountUsageStatus,
     AccountUsageWindow, AccountUsageWindowKind, AgentTask, AgentTaskActivity,
     AgentTaskActivityKind, AgentTaskUsage, AgentTranscriptEntry, AgentWorkflow, AgentWorkflowAgent,
-    AgentWorkflowAgentState, AgentWorkflowPhase, ApprovalDecision, ApprovalRequest,
+    AgentWorkflowAgentState, AgentWorkflowPhase, ApprovalDecision, ApprovalReason, ApprovalRequest,
     AutoCompactionPolicy, CompactionTrigger, ContextCompaction, ContextWindowUsage, DenyAll,
     EventSink, InteractionHandler, LaunchContext, LaunchContextCapabilities, McpServerConfig,
     NoopEventSink, PermissionMode, PermissionSupport, PlanEntry, PlanEntryStatus, Provider,

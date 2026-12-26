@@ -892,6 +892,7 @@ fn permission(properties: &Value, turn: &TurnState, output: &mut AdapterOutput) 
         tool_name,
         description: Some(description),
         input: properties.clone(),
+        reason: None,
     };
     // Defence in depth. A plan turn and an empty tool allowlist are already
     // denied by the configuration the server was started with, so reaching

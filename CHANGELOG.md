@@ -24,6 +24,12 @@ Versioning and Keep a Changelog conventions.
 
 ### Added
 
+- `ApprovalRequest::reason` says why Claude Code asked: its
+  `decision_reason_type`, `decision_reason_code` and `decision_reason`, so a
+  host can tell auto mode's check refusing a call from the check not running,
+  or from the user's own rule. `None` for providers that give no reason.
+  `ApprovalRequest` gained a field: code that builds one must set it.
+
 - Claude hosts can ask what fills the context window with
   `harness_options.context_breakdown = "true"`. Once per turn the adapter sends
   Claude's `get_context_usage` request and reports the answer as
