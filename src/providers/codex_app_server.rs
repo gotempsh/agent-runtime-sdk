@@ -280,7 +280,7 @@ pub(super) fn prepare_turn(request: &TurnRequest, state: &mut AdapterState) -> R
                 "skill_approval": false,
             }});
         }
-        None | Some("false") | Some("true") => {}
+        None | Some("false" | "true") => {}
         Some(_) => {
             return Err(RuntimeError::InvalidRequest {
                 field: "harness_options.mcp_elicitations",
