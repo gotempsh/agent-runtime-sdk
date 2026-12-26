@@ -807,6 +807,11 @@ impl ParkedOutput {
             if declined_request && is_interaction_request(&event) {
                 continue;
             }
+            // A report answers the turn that asked, which is over; the next
+            // turn asks for its own if it wants one.
+            if matches!(event, TurnEvent::ContextBreakdown { .. }) {
+                continue;
+            }
             if self.events.len() >= MAX_PARKED_EVENTS {
                 if let Some(oldest) = self
                     .events
@@ -1422,6 +1427,20 @@ impl<R: tokio::io::AsyncBufRead + Unpin> tokio::io::AsyncBufRead for ArrivalRead
     }
 }
 
+/// Options a host sets for itself, which the adapter validates: they are not
+/// choices a user makes, so no control group advertises them.
+///
+/// - Claude `permission_ask_tools`: the tools that ask the host before running.
+/// - Claude `context_breakdown`: report what fills the context window.
+fn host_owned_option(provider: Provider, key: &str, value: &str) -> bool {
+    provider == Provider::Claude
+        && match key {
+            "permission_ask_tools" => true,
+            "context_breakdown" => matches!(value, "true" | "false"),
+            _ => false,
+        }
+}
+
 /// The harness options that decide whether a retained process is reused, left
 /// without those the process applies in place: a Claude process switches Fast
 /// mode and permission mode live, and an ACP session applies a changed `config`
@@ -1437,6 +1456,10 @@ fn retained_fingerprint_options(
     if claude_live {
         options.remove("permission_mode");
         options.remove("fast_mode");
+    }
+    // Asks for one turn's report; the process is the same either way.
+    if provider == Provider::Claude {
+        options.remove("context_breakdown");
     }
     if provider == Provider::Acp {
         options.remove("config");
@@ -4617,6 +4640,9 @@ impl AgentRuntime {
                 && provider == Provider::Claude
                 && matches!(value.as_str(), "true" | "false")
             {
+                continue;
+            }
+            if host_owned_option(provider, key, value) {
                 continue;
             }
             let Some(group) = control_groups.iter().find(|group| group.id == *key) else {
@@ -8193,6 +8219,43 @@ mod tests {
     }
 
     #[test]
+    fn host_owned_claude_options_pass_without_a_control_group() {
+        assert!(host_owned_option(
+            Provider::Claude,
+            "permission_ask_tools",
+            "CronCreate,ScheduleWakeup"
+        ));
+        assert!(host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "true"
+        ));
+        assert!(host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "false"
+        ));
+        // A value the adapter would not understand still fails validation.
+        assert!(!host_owned_option(
+            Provider::Claude,
+            "context_breakdown",
+            "yes"
+        ));
+        // Only Claude has them, and nothing else is waved through.
+        assert!(!host_owned_option(
+            Provider::Codex,
+            "permission_ask_tools",
+            "x"
+        ));
+        assert!(!host_owned_option(
+            Provider::Codex,
+            "context_breakdown",
+            "true"
+        ));
+        assert!(!host_owned_option(Provider::Claude, "made_up", "true"));
+    }
+
+    #[test]
     fn claude_fast_mode_switches_in_place_and_does_not_decide_on_a_new_process() {
         let command = |args: &[&str]| {
             let mut spec = CommandSpec::new("claude");
@@ -8501,6 +8564,7 @@ mod tests {
             tool_name: "Bash".to_owned(),
             input: serde_json::json!({}),
             description: None,
+            reason: None,
         })
     }
 
@@ -8700,6 +8764,20 @@ mod tests {
         let claude = retained_fingerprint_options(Provider::Claude, &options, true);
         assert!(!claude.contains_key("permission_mode") && !claude.contains_key("fast_mode"));
         assert!(claude.contains_key("config") && claude.contains_key("agent"));
+
+        // Asking for one turn's context report keeps the process; a changed
+        // approval rule is a launch setting and needs a new one.
+        let mut reported = options.clone();
+        reported.insert("context_breakdown".into(), "true".into());
+        assert_eq!(
+            retained_fingerprint_options(Provider::Claude, &reported, true),
+            claude
+        );
+        reported.insert("permission_ask_tools".into(), "CronCreate".into());
+        assert_ne!(
+            retained_fingerprint_options(Provider::Claude, &reported, true),
+            claude
+        );
 
         // Other providers are compared as given.
         assert_eq!(
@@ -9790,6 +9868,7 @@ mod tests {
                     tool_name: "shell".into(),
                     input: Value::Null,
                     description: None,
+                    reason: None,
                 };
                 Ok(AdapterOutput {
                     events: vec![TurnEvent::ApprovalRequested(approval.clone())],

@@ -5,7 +5,47 @@ Versioning and Keep a Changelog conventions.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Claude turn in which a queued message was read now failed after Claude had
+  answered: the stopped step's own result (`error_during_execution`,
+  `terminal_reason: aborted_tools` or `aborted_streaming`) stayed as the turn's
+  failure, which also ended the process and its background work. The stopped
+  step no longer fails the turn. Provider failures, and an abort the host did
+  not ask for, still do.
+
+- A Claude turn carrying `harness_options.permission_ask_tools` was refused as
+  an unadvertised control before it started. Host-owned Claude options
+  (`permission_ask_tools`, `context_breakdown`) now pass request validation;
+  the adapter still validates their values.
+
+- A Claude answer to a title or context request that arrives after its turn
+  ended no longer retires the parked process and the background work it holds.
+
 ### Added
+
+- `ApprovalRequest::reason` says why Claude Code asked: its
+  `decision_reason_type`, `decision_reason_code` and `decision_reason`, so a
+  host can tell auto mode's check refusing a call from the check not running,
+  or from the user's own rule. `None` for providers that give no reason.
+  `ApprovalRequest` gained a field: code that builds one must set it.
+
+- Claude hosts can ask what fills the context window with
+  `harness_options.context_breakdown = "true"`. Once per turn the adapter sends
+  Claude's `get_context_usage` request and reports the answer as
+  `TurnEvent::ContextBreakdown`: tokens per category (system prompt, tools,
+  memory files, skills, MCP tools, messages), the window size and the files and
+  tools behind each. A CLI without the request is left as it was. Turning it
+  on or off keeps the running process, and a late answer is never reported as
+  the next turn's.
+
+- Claude hosts can require an approval request for chosen tools with
+  `harness_options.permission_ask_tools` (comma-separated permission rules,
+  passed as `permissions.ask` in `--settings`). Claude asks even in auto and
+  bypass modes, so a host can answer a tool itself, for example taking over
+  `CronCreate` and `ScheduleWakeup` timers that would otherwise live only in
+  the process. Commas inside a rule's parentheses belong to the rule, and
+  unmatched parentheses are refused.
 
 - Codex app-server hosts can opt into MCP permission routing with
   `harness_options.mcp_elicitations = "true"` while keeping command approval

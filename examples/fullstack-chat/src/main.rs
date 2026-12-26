@@ -2990,6 +2990,7 @@ impl AgentAdapter for DemoAdapter {
                     tool_name: value["tool"].as_str().unwrap_or("command").to_string(),
                     input: value.get("input").cloned().unwrap_or(Value::Null),
                     description: value["description"].as_str().map(str::to_string),
+                    reason: None,
                 };
                 output
                     .events

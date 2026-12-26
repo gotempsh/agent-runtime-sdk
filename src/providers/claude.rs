@@ -14,14 +14,14 @@ use crate::{
     AccountUsageWindow, AccountUsageWindowKind, AdapterOutput, AgentAdapter, AgentTask,
     AgentTaskActivity, AgentTaskActivityKind, AgentTaskUsage, AgentTranscriptEntry, AgentWorkflow,
     AgentWorkflowAgent, AgentWorkflowAgentState, AgentWorkflowPhase, ApprovalDecision,
-    ApprovalRequest, AuthenticationProbeSpec, AutoCompactionPolicy, CatalogProbeSpec, CommandSpec,
-    CompactionTrigger, ContextCompaction, ContextWindowUsage, HarnessAuthentication,
-    HarnessCatalogStatus, HarnessControlGroup, HarnessControlKind, HarnessControlOption,
-    HarnessModel, HarnessModelCatalog, HarnessReasoningEffort, InteractionRequest,
-    LaunchContextCapabilities, McpServerConfig, PermissionMode, PermissionSupport, Provider,
-    ProviderReadiness, ProviderTerminalFailure, QuestionAnswer, QuestionRequest, Result, RunStatus,
-    RuntimeError, ToolCallStatus, ToolImage, TransportExitStatus, TurnCapabilities, TurnEvent,
-    TurnRequest, Usage,
+    ApprovalReason, ApprovalRequest, AuthenticationProbeSpec, AutoCompactionPolicy,
+    CatalogProbeSpec, CommandSpec, CompactionTrigger, ContextCompaction, ContextWindowUsage,
+    HarnessAuthentication, HarnessCatalogStatus, HarnessControlGroup, HarnessControlKind,
+    HarnessControlOption, HarnessModel, HarnessModelCatalog, HarnessReasoningEffort,
+    InteractionRequest, LaunchContextCapabilities, McpServerConfig, PermissionMode,
+    PermissionSupport, Provider, ProviderReadiness, ProviderTerminalFailure, QuestionAnswer,
+    QuestionRequest, Result, RunStatus, RuntimeError, ToolCallStatus, ToolImage,
+    TransportExitStatus, TurnCapabilities, TurnEvent, TurnRequest, Usage,
 };
 
 const CLAUDE_STATE_KEY: &str = "claude.native_tasks";
@@ -49,6 +49,9 @@ const FOLLOW_UP_GRACE: Duration = Duration::from_secs(3);
 /// Request ID of the native interrupt the runtime sends to a retained turn.
 const INTERRUPT_REQUEST_ID: &str = "temps-agent-runtime-interrupt";
 const SESSION_TITLE_REQUEST_ID: &str = "temps-agent-runtime-session-title";
+/// Starts the ID of every context usage request; the rest is unique to the turn
+/// that asked, so an answer that arrives late is never taken for the next turn's.
+const CONTEXT_USAGE_REQUEST_PREFIX: &str = "temps-agent-runtime-context-usage-";
 /// Claude Code's own client titles from at most this much of the prompt.
 const SESSION_TITLE_DESCRIPTION_CHARS: usize = 1000;
 /// Upper bound on user messages one turn may submit, its prompt included.
@@ -465,6 +468,14 @@ struct ClaudeNativeState {
     /// is written after the turn's first frame.
     #[serde(default)]
     session_title_description: Option<String>,
+    /// The host asked for this turn's context breakdown
+    /// (`harness_options.context_breakdown`); cleared when the request is
+    /// written after the turn's first frame.
+    #[serde(default)]
+    context_breakdown_wanted: bool,
+    /// The context usage request this turn is waiting on.
+    #[serde(default)]
+    context_usage_request: Option<String>,
 }
 
 fn accept_input_receipt(previous: &str, next: &str) -> bool {
@@ -1140,6 +1151,10 @@ impl AgentAdapter for Claude {
                     .take(SESSION_TITLE_DESCRIPTION_CHARS)
                     .collect()
             });
+        native.context_breakdown_wanted = request
+            .harness_options
+            .get("context_breakdown")
+            .is_some_and(|value| value == "true");
         native
             .own_commands
             .insert(new_message_uuid(), "pending".to_string());
@@ -1457,6 +1472,21 @@ impl AgentAdapter for Claude {
             };
             settings.insert("fastMode".into(), serde_json::Value::Bool(enabled));
         }
+        // Comma-separated Claude permission rules that must ask the
+        // application first (`permissions.ask`), even in auto or bypass
+        // modes. The application answers through its approval handler; an
+        // application can take over a tool this way, such as CronCreate.
+        if let Some(tools) = request.harness_options.get("permission_ask_tools") {
+            let rules = split_permission_rules(tools)
+                .filter(|rules| !rules.is_empty() && !tools.chars().any(char::is_control))
+                .ok_or_else(|| RuntimeError::InvalidRequest {
+                    field: "harness_options.permission_ask_tools",
+                    message: "Claude permission ask rules must be a comma-separated list of tool \
+                              rules with matching parentheses"
+                        .into(),
+                })?;
+            settings.insert("permissions".into(), json!({ "ask": rules }));
+        }
         if !settings.is_empty() {
             spec.args.extend([
                 "--settings".into(),
@@ -1514,6 +1544,30 @@ impl AgentAdapter for Claude {
         Ok(spec)
     }
 
+    /// A report or a title asked for during a turn can be answered after
+    /// that turn ended. It says nothing about the parked process, so it must
+    /// not retire it (and stop the background work it holds).
+    fn classify_idle_frame(&self, line: &str) -> crate::adapter::IdleFrame {
+        let late_answer = serde_json::from_str::<Value>(line)
+            .ok()
+            .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("control_response"))
+            .and_then(|frame| {
+                frame
+                    .pointer("/response/request_id")
+                    .and_then(Value::as_str)
+                    .map(|id| {
+                        id.starts_with(CONTEXT_USAGE_REQUEST_PREFIX)
+                            || id == SESSION_TITLE_REQUEST_ID
+                    })
+            })
+            .unwrap_or(false);
+        if late_answer {
+            crate::adapter::IdleFrame::Background
+        } else {
+            crate::adapter::IdleFrame::Unexpected
+        }
+    }
+
     fn parse_line(&self, line: &str, state: &mut AdapterState) -> Result<AdapterOutput> {
         let value: Value = serde_json::from_str(line).map_err(|error| RuntimeError::Protocol {
             provider: Provider::Claude,
@@ -1530,6 +1584,16 @@ impl AgentAdapter for Claude {
             output
                 .optional_writes
                 .push(session_title_frame(&description)?);
+        }
+        // The same moment suits the context breakdown: the session then holds
+        // this turn's message. A CLI without `get_context_usage` answers with
+        // an error, which is ignored below.
+        if std::mem::take(&mut native.context_breakdown_wanted) {
+            let id = format!("{CONTEXT_USAGE_REQUEST_PREFIX}{}", new_message_uuid());
+            if let Some(frame) = context_usage_frame(&id) {
+                output.optional_writes.push(frame);
+                native.context_usage_request = Some(id);
+            }
         }
         match value
             .get("type")
@@ -1843,6 +1907,7 @@ impl AgentAdapter for Claude {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         input,
+                        reason: approval_reason(&value),
                     };
                     output.events.push(if tool_name == "ExitPlanMode" {
                         TurnEvent::PlanApprovalRequested(request.clone())
@@ -1878,16 +1943,7 @@ impl AgentAdapter for Claude {
                 // A control acknowledgement is not evidence that a result's
                 // error was caused by interruption. Preserve provider failures.
                 let requested_interrupt = std::mem::take(&mut native.read_now_interrupt);
-                let interrupted = requested_interrupt
-                    && value
-                        .get("errors")
-                        .and_then(Value::as_array)
-                        .is_some_and(|errors| {
-                            !errors.is_empty()
-                                && errors
-                                    .iter()
-                                    .all(|error| error.as_str() == Some("interrupted"))
-                        });
+                let interrupted = requested_interrupt && ended_by_interrupt(&value);
                 let failed =
                     !interrupted && value.get("is_error").and_then(Value::as_bool) == Some(true);
                 if interrupted {
@@ -2064,6 +2120,23 @@ impl AgentAdapter for Claude {
                             super::report_session_title(title, state, &mut output);
                         }
                     }
+                    // Only this turn's own answer counts: an earlier turn's
+                    // can arrive now, or be replayed from between turns. Only
+                    // a successful report with a body is passed on; a refusal
+                    // leaves the host with its last one.
+                    Some(id) if native.context_usage_request.as_deref() == Some(id) => {
+                        native.context_usage_request = None;
+                        let succeeded = value.pointer("/response/subtype").and_then(Value::as_str)
+                            == Some("success");
+                        if let Some(report) = value
+                            .pointer("/response/response")
+                            .filter(|report| succeeded && report.is_object())
+                        {
+                            output.events.push(TurnEvent::ContextBreakdown {
+                                report: report.clone(),
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2132,6 +2205,51 @@ impl AgentAdapter for Claude {
         };
         encode_control_response(&request.id, response).map(Some)
     }
+}
+
+/// Split comma-separated permission rules, keeping the commas inside a rule's
+/// parentheses, such as `Read(./2026,12.csv)`. A backslash escapes the next
+/// character, as in Claude's own rules. `None` when parentheses don't match:
+/// Claude would be given a rule that silently protects nothing.
+fn split_permission_rules(list: &str) -> Option<Vec<&str>> {
+    let mut rules = Vec::new();
+    let (mut start, mut depth, mut escaped) = (0, 0_usize, false);
+    for (index, character) in list.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                rules.push(&list[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    rules.push(&list[start..]);
+    Some(
+        rules
+            .into_iter()
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())
+            .collect(),
+    )
+}
+
+/// Claude's `get_context_usage` control request: the data behind `/context`.
+fn context_usage_frame(id: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": "get_context_usage" }
+    }))
+    .ok()
 }
 
 fn session_title_frame(description: &str) -> Result<Vec<u8>> {
@@ -2933,6 +3051,26 @@ fn translate_system_task(
     }
 }
 
+/// Why Claude Code asked, from a `can_use_tool` request. `None` when it gave no
+/// reason, as older versions do.
+fn approval_reason(frame: &Value) -> Option<ApprovalReason> {
+    let text = |key: &str| {
+        frame
+            .get("request")
+            .and_then(|request| request.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(bounded)
+    };
+    let reason = ApprovalReason {
+        kind: text("decision_reason_type"),
+        code: text("decision_reason_code"),
+        text: text("decision_reason"),
+    };
+    (reason != ApprovalReason::default()).then_some(reason)
+}
+
 /// Apply a native frame with any retired identity temporarily available for enrichment.
 fn translate_system_task_frame(
     value: &Value,
@@ -3553,6 +3691,37 @@ fn bounded_note(reason: &str) -> String {
 /// It is Claude's own debug record, not an explanation.
 const CLAUDE_EDE_DIAGNOSTIC: &str = "[ede_diagnostic]";
 
+/// Whether a result only says its exchange was cut short by an interrupt.
+///
+/// Claude Code ends an interrupted exchange with `error_during_execution`,
+/// its debug line as the error and `terminal_reason: "aborted_streaming"` or
+/// `"aborted_tools"`. Its `errors` can also list unrelated lines the CLI
+/// logged meanwhile, so the reason decides whenever there is one; a provider
+/// failure carries its own (`api_error`, `model_error`, ...) or none.
+fn ended_by_interrupt(result: &Value) -> bool {
+    if let Some(reason) = result.get("terminal_reason").and_then(Value::as_str) {
+        return matches!(reason, "aborted_streaming" | "aborted_tools");
+    }
+    result
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            !errors.is_empty()
+                && errors.iter().filter_map(Value::as_str).count() == errors.len()
+                && errors.iter().filter_map(Value::as_str).all(|error| {
+                    let error = error.trim();
+                    error == "interrupted"
+                        || error
+                            .strip_prefix(CLAUDE_EDE_DIAGNOSTIC)
+                            .is_some_and(|fields| {
+                                fields
+                                    .split_whitespace()
+                                    .any(|field| field == "result_type=user")
+                            })
+                })
+        })
+}
+
 /// What a failed result's `errors` should say: the first real error, or, when
 /// Claude's debug line is all there is, what it means in words (the line
 /// itself kept at the end for debugging).
@@ -4095,6 +4264,194 @@ setTimeout(() => {
     }
 
     #[test]
+    fn context_breakdown_is_asked_once_per_turn_and_reported() {
+        use crate::adapter::IdleFrame;
+
+        let adapter = Claude::default();
+        let mut state = AdapterState::default();
+        let mut request = TurnRequest::new(Provider::Claude, ".", "test");
+        request
+            .harness_options
+            .insert("context_breakdown".into(), "true".into());
+        adapter.prepare_turn(&request, &mut state).unwrap();
+
+        let first = adapter
+            .parse_line(
+                r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+                &mut state,
+            )
+            .unwrap();
+        let asked: Vec<serde_json::Value> = first
+            .optional_writes
+            .iter()
+            .map(|frame| serde_json::from_slice(frame).unwrap())
+            .collect();
+        let usage_id = |frames: &[serde_json::Value]| {
+            frames
+                .iter()
+                .find(|frame| frame["request"]["subtype"] == "get_context_usage")
+                .and_then(|frame| frame["request_id"].as_str())
+                .expect("asked for the context usage")
+                .to_owned()
+        };
+        let first_id = usage_id(&asked);
+        // Asked once: later frames don't repeat it.
+        let second = adapter
+            .parse_line(
+                r#"{"type":"system","subtype":"status","session_id":"s"}"#,
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(second.optional_writes, Vec::<Vec<u8>>::new());
+
+        let answered = adapter
+            .parse_line(
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":first_id,"response":{"totalTokens":19720,"maxTokens":1_000_000,"categories":[{"id":"system_prompt","name":"System prompt","tokens":2685,"kind":"used"}]}}}).to_string(),
+                &mut state,
+            )
+            .unwrap();
+        assert!(matches!(
+            answered.events.as_slice(),
+            [TurnEvent::ContextBreakdown { report }] if report["totalTokens"] == 19720
+                && report["categories"][0]["id"] == "system_prompt"
+        ));
+
+        // The next turn asks with its own ID, so an answer to the first one
+        // that arrives late is not reported as the second turn's.
+        adapter.prepare_turn(&request, &mut state).unwrap();
+        let next: Vec<serde_json::Value> = adapter
+            .parse_line(
+                r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+                &mut state,
+            )
+            .unwrap()
+            .optional_writes
+            .iter()
+            .map(|frame| serde_json::from_slice(frame).unwrap())
+            .collect();
+        let second_id = usage_id(&next);
+        assert_ne!(first_id, second_id);
+        let late_report = adapter
+            .parse_line(
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":first_id,"response":{"totalTokens":1}}}).to_string(),
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(late_report.events, Vec::new());
+
+        // A CLI without the request refuses it: nothing is reported.
+        let refused = adapter
+            .parse_line(
+                &json!({"type":"control_response","response":{"subtype":"error","request_id":second_id,"error":"unsupported"}}).to_string(),
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(refused.events, Vec::new());
+
+        // An answer that arrives after the turn ended leaves the parked
+        // process alone; any other frame between turns still retires it.
+        let late = |id: &str| {
+            json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}}).to_string()
+        };
+        assert!(matches!(
+            adapter.classify_idle_frame(&late(&second_id)),
+            IdleFrame::Background
+        ));
+        assert!(matches!(
+            adapter.classify_idle_frame(&late(SESSION_TITLE_REQUEST_ID)),
+            IdleFrame::Background
+        ));
+        assert!(matches!(
+            adapter.classify_idle_frame(&late("someone-else")),
+            IdleFrame::Unexpected
+        ));
+        assert!(matches!(
+            adapter.classify_idle_frame(r#"{"type":"assistant"}"#),
+            IdleFrame::Unexpected
+        ));
+        assert!(matches!(
+            adapter.classify_idle_frame("not json"),
+            IdleFrame::Unexpected
+        ));
+
+        // Without the option nothing is asked.
+        let mut quiet = AdapterState::default();
+        adapter
+            .prepare_turn(&TurnRequest::new(Provider::Claude, ".", "test"), &mut quiet)
+            .unwrap();
+        let frame = adapter
+            .parse_line(
+                r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+                &mut quiet,
+            )
+            .unwrap();
+        assert_eq!(frame.optional_writes, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn permission_ask_tools_become_claude_ask_rules() {
+        let adapter = Claude::default();
+        let mut request = TurnRequest::new(Provider::Claude, ".", "test");
+        request
+            .harness_options
+            .insert("fast_mode".into(), "false".into());
+        request.harness_options.insert(
+            "permission_ask_tools".into(),
+            "CronCreate, ScheduleWakeup,,".into(),
+        );
+        let command = adapter.command(&request).unwrap();
+        let settings: Vec<_> = command
+            .args
+            .windows(2)
+            .filter(|args| args[0] == "--settings")
+            .collect();
+        assert_eq!(settings.len(), 1);
+        let value: serde_json::Value =
+            serde_json::from_str(&settings[0][1].to_string_lossy()).unwrap();
+        assert_eq!(
+            value["permissions"]["ask"],
+            json!(["CronCreate", "ScheduleWakeup"])
+        );
+        assert_eq!(value["fastMode"], false);
+
+        for (rules, expected) in [
+            (
+                "Read(./reports/2026,12.csv), Bash(git push:*)",
+                json!(["Read(./reports/2026,12.csv)", "Bash(git push:*)"]),
+            ),
+            (
+                r"Read(./a\(1,2.csv),CronCreate",
+                json!([r"Read(./a\(1,2.csv)", "CronCreate"]),
+            ),
+        ] {
+            request
+                .harness_options
+                .insert("permission_ask_tools".into(), rules.into());
+            let command = adapter.command(&request).unwrap();
+            let settings = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--settings")
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(&settings[1].to_string_lossy()).unwrap();
+            assert_eq!(value["permissions"]["ask"], expected);
+        }
+
+        for invalid in [
+            " , ",
+            "CronCreate\nBash",
+            "Read(./a,b.csv",
+            "Read(./a), b.csv)",
+        ] {
+            request
+                .harness_options
+                .insert("permission_ask_tools".into(), invalid.into());
+            assert!(adapter.command(&request).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn maps_special_claude_thinking_choices_to_session_launch_flags() {
         let adapter = Claude::default();
         let mut off = TurnRequest::new(Provider::Claude, ".", "test");
@@ -4609,6 +4966,43 @@ setTimeout(() => {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn an_approval_says_why_claude_asked() {
+        let adapter = Claude::default();
+        let ask = |request: Value| {
+            let frame = json!({"type": "control_request", "request_id": "ask", "request": request});
+            let output = adapter
+                .parse_line(&frame.to_string(), &mut AdapterState::default())
+                .unwrap();
+            match output.interaction {
+                Some(InteractionRequest::Approval { request, .. }) => request.reason,
+                other => panic!("expected an approval, got {other:?}"),
+            }
+        };
+        let reason = ask(json!({
+            "tool_name": "Bash",
+            "input": {"command": "ls"},
+            "decision_reason_type": "classifier",
+            "decision_reason_code": "classifier_transcript_too_long",
+            "decision_reason": "The conversation is too long to check.",
+        }))
+        .expect("a reason");
+        assert_eq!(reason.kind.as_deref(), Some("classifier"));
+        assert_eq!(
+            reason.code.as_deref(),
+            Some("classifier_transcript_too_long")
+        );
+        assert_eq!(
+            reason.text.as_deref(),
+            Some("The conversation is too long to check.")
+        );
+        assert_eq!(
+            ask(json!({"tool_name": "Bash", "input": {}, "decision_reason": " "})),
+            None,
+            "a version that gives no reason"
+        );
     }
 
     #[test]
@@ -6454,6 +6848,125 @@ setTimeout(() => {
             peek_native_state(&state).unwrap().own_commands["same"],
             "started"
         );
+    }
+
+    /// Frames Claude Code 2.1.334 sends when a queued message is read now: the
+    /// interrupted exchange ends as a failed result, then the queued message
+    /// is answered in the same turn.
+    const READ_NOW_INTERRUPTED_RESULT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"tool_use","terminal_reason":"aborted_tools","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"]}"#;
+
+    /// A retained turn working on its prompt, with `waiting` queued and asked
+    /// to be read now.
+    fn turn_reading_waiting_message_now(adapter: &Claude) -> (AdapterState, String) {
+        let (mut state, prompt) = retained_turn_with_prompt(adapter);
+        adapter
+            .parse_line(&lifecycle(&prompt, "started"), &mut state)
+            .unwrap();
+        adapter
+            .encode_identified_input(Some("waiting"), "read this now", &mut state)
+            .unwrap();
+        adapter
+            .parse_line(&lifecycle("waiting", "queued"), &mut state)
+            .unwrap();
+        adapter
+            .encode_input_control("waiting", false, &mut state)
+            .unwrap()
+            .unwrap();
+        (state, prompt)
+    }
+
+    #[test]
+    fn a_message_read_now_is_answered_in_a_turn_that_succeeds() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = turn_reading_waiting_message_now(&adapter);
+        let mut feed = |line: &str| adapter.parse_line(line, &mut state).unwrap();
+        assert!(!feed(READ_NOW_INTERRUPTED_RESULT).terminal);
+        feed(&lifecycle(&prompt, "cancelled"));
+        feed(&lifecycle("waiting", "started"));
+        feed(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Fixed. All done."}}}"#,
+        );
+        feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"Fixed. All done."}"#,
+        );
+        assert!(feed(&lifecycle("waiting", "completed")).terminal);
+        assert!(state.terminal_failure.is_none());
+        assert_eq!(state.result.status, RunStatus::Succeeded);
+        assert!(state.result.text.ends_with("Fixed. All done."));
+    }
+
+    #[test]
+    fn a_message_read_now_keeps_background_work_for_the_next_turn() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = turn_reading_waiting_message_now(&adapter);
+        for line in [
+            READ_NOW_INTERRUPTED_RESULT.to_owned(),
+            lifecycle(&prompt, "cancelled"),
+            lifecycle("waiting", "started"),
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Watch CI"}]}"#.to_owned(),
+            r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Watching."}"#.to_owned(),
+            lifecycle("waiting", "completed"),
+        ] {
+            adapter.parse_line(&line, &mut state).unwrap();
+        }
+        assert!(adapter.retained_handoff_ready(&state));
+        assert!(adapter.retained_background_work(&state));
+    }
+
+    #[test]
+    fn an_interrupt_is_told_from_a_provider_failure_by_why_the_exchange_ended() {
+        // (result fields, whether the turn keeps a failure)
+        for (fields, failed) in [
+            // A line the CLI logged meanwhile does not turn it into a failure.
+            (
+                r#""terminal_reason":"aborted_streaming","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null","Error: logged meanwhile"]"#,
+                false,
+            ),
+            // CLIs that report no reason.
+            (
+                r#""errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]"#,
+                false,
+            ),
+            (
+                r#""errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null","API Error: 529 Overloaded"]"#,
+                true,
+            ),
+            (
+                r#""errors":["[ede_diagnostic] result_type=assistant last_content_type=none stop_reason=max_tokens"]"#,
+                true,
+            ),
+            (r#""errors":[]"#, true),
+            // The exchange failed by itself before the interrupt reached it.
+            (
+                r#""terminal_reason":"api_error","errors":["interrupted"]"#,
+                true,
+            ),
+        ] {
+            let adapter = Claude::default();
+            let (mut state, _) = turn_reading_waiting_message_now(&adapter);
+            adapter
+                .parse_line(
+                    &format!(
+                        r#"{{"type":"result","subtype":"error_during_execution","is_error":true,{fields}}}"#
+                    ),
+                    &mut state,
+                )
+                .unwrap();
+            assert_eq!(state.terminal_failure.is_some(), failed, "{fields}");
+        }
+    }
+
+    #[test]
+    fn an_aborted_exchange_nobody_interrupted_still_fails() {
+        let adapter = Claude::default();
+        let (mut state, prompt) = retained_turn_with_prompt(&adapter);
+        adapter
+            .parse_line(&lifecycle(&prompt, "started"), &mut state)
+            .unwrap();
+        adapter
+            .parse_line(READ_NOW_INTERRUPTED_RESULT, &mut state)
+            .unwrap();
+        assert!(state.terminal_failure.is_some());
     }
 
     #[test]
