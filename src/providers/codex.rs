@@ -225,8 +225,8 @@ pub(super) fn resolve_controls(request: &TurnRequest) -> Result<Option<(&str, &s
     if !has_native_options && matches!(request.permission_mode, PermissionMode::FullAccess) {
         return Ok(None);
     }
-    let approval = request.harness_options.get("approval_policy").map_or_else(
-        || match &request.permission_mode {
+    let approval = request.harness_options.get("approval_policy").map_or(
+        match &request.permission_mode {
             PermissionMode::Custom(value) => value.as_str(),
             _ => "on-request",
         },
