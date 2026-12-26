@@ -173,6 +173,13 @@ for line in sys.stdin:
     else:INTERRUPT.set()
    with WORK:queued=[uuid for uuid,_ in QUEUE]
    emit({'type':'control_response','response':{'request_id':frame['request_id'],'subtype':'success','response':{'still_queued':queued}}})
+  elif subtype=='get_context_usage':
+   log('context-asked')
+   def answer(request_id=frame['request_id']):
+    while not released('context-release'):time.sleep(.01)
+    emit({'type':'control_response','response':{'request_id':request_id,'subtype':'success','response':{'totalTokens':1}}})
+    log('context-answered')
+   threading.Thread(target=answer,daemon=True).start()
   elif subtype in('set_model','apply_flag_settings','set_permission_mode'):
    log('setting',request=frame['request'])
    if released('refuse-settings'):
@@ -617,6 +624,45 @@ async fn interrupting_stops_foreground_work_and_keeps_background_work() {
         AgentTaskActivityKind::Completed
     ));
     assert_eq!(f.logged("bg-finished"), 1);
+    assert_eq!(f.spawns(), 1, "{:?}", f.events());
+    f.dispose().await;
+}
+
+#[tokio::test]
+async fn a_context_report_arriving_between_turns_is_not_given_to_the_next_turn() {
+    let f = Fixture::new(true).await;
+    let mut input = Fixture::input("one", "spawn-bg-then-work");
+    input.harness_options = Some([("context_breakdown".into(), "true".into())].into());
+    let turn = f.start_input(input).await.unwrap();
+    f.wait_for_log("work-start").await;
+    f.wait_for_log("context-asked").await;
+    assert_eq!(
+        turn.interrupt.interrupt().await,
+        InterruptOutcome::Interrupted
+    );
+    let (_, interrupted) = turn.finish().await;
+    assert_eq!(
+        interrupted.expect_err("interrupted").kind,
+        RuntimeFailureKind::Cancelled
+    );
+
+    // Claude answers while its background work keeps the process parked.
+    f.release("context-release");
+    f.wait_for_log("context-answered").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The next turn did not ask for a report, and keeps the same process.
+    let next = f.start("two", "second").await;
+    f.wait_for_reply("second").await;
+    f.release("bg-release");
+    let (events, result) = next.finish().await;
+    assert!(result.unwrap().text.contains("reply:second"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextBreakdown { .. })),
+        "{events:?}"
+    );
     assert_eq!(f.spawns(), 1, "{:?}", f.events());
     f.dispose().await;
 }

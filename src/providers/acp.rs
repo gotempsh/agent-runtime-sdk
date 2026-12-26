@@ -1559,6 +1559,7 @@ fn agent_request(
             input: input
                 .unwrap_or_else(|| json!({"kind": kind, "locations": tool.get("locations")})),
             description: Some(description),
+            reason: None,
         },
         original: value.clone(),
     });

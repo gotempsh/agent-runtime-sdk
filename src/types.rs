@@ -1155,6 +1155,17 @@ pub enum TurnEvent {
         /// Provider-native display title, trimmed and non-empty.
         title: String,
     },
+    /// The harness's own account of what fills its context window, sent once
+    /// per turn when the host sets `harness_options.context_breakdown` to
+    /// `true`. Claude answers with the data behind its `/context` view:
+    /// tokens per category (system prompt, tools, memory files, skills, MCP
+    /// tools, messages), the window size and the files and tools behind
+    /// each category. The report is the provider's JSON as it stands, so a
+    /// host reads the fields it knows and ignores the rest.
+    ContextBreakdown {
+        /// Provider-native report.
+        report: Value,
+    },
     /// Incremental assistant prose.
     TextDelta {
         /// Newly generated prose.
@@ -1371,6 +1382,27 @@ pub struct ApprovalRequest {
     pub input: Value,
     /// Optional human-readable description.
     pub description: Option<String>,
+    /// Why the provider asked instead of deciding by itself, when it said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApprovalReason>,
+}
+
+/// Why a provider asked for an approval, in the provider's own terms.
+///
+/// Every field is provider-native and may gain values, so applications should
+/// treat an unknown one as "no known reason". The text is for display only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalReason {
+    /// Which component asked, such as Claude Code's `classifier` or `rule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// A narrower provider code, such as `classifier_transcript_too_long`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The provider's explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Question requested by an adapter.

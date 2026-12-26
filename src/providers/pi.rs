@@ -384,6 +384,7 @@ fn extension_ui_request(value: &Value, output: &mut AdapterOutput) -> Result<()>
                 tool_name: "pi_extension_confirm".into(),
                 input: json!({ "title": title, "message": message }),
                 description,
+                reason: None,
             };
             output
                 .events
