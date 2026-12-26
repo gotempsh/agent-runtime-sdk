@@ -62,7 +62,7 @@ url = "2"
 nix = { version = "0.31", features = ["process", "signal"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-# Only process inspection is needed. sysinfo 0.39 requires Rust 1.95, the SDK minimum.
+# Only process inspection is needed. sysinfo 0.40 requires Rust 1.95, the SDK minimum.
 sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
 
 [dev-dependencies]
