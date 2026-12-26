@@ -49,7 +49,9 @@ const FOLLOW_UP_GRACE: Duration = Duration::from_secs(3);
 /// Request ID of the native interrupt the runtime sends to a retained turn.
 const INTERRUPT_REQUEST_ID: &str = "temps-agent-runtime-interrupt";
 const SESSION_TITLE_REQUEST_ID: &str = "temps-agent-runtime-session-title";
-const CONTEXT_USAGE_REQUEST_ID: &str = "temps-agent-runtime-context-usage";
+/// Starts the ID of every context usage request; the rest is unique to the turn
+/// that asked, so an answer that arrives late is never taken for the next turn's.
+const CONTEXT_USAGE_REQUEST_PREFIX: &str = "temps-agent-runtime-context-usage-";
 /// Claude Code's own client titles from at most this much of the prompt.
 const SESSION_TITLE_DESCRIPTION_CHARS: usize = 1000;
 /// Upper bound on user messages one turn may submit, its prompt included.
@@ -471,6 +473,9 @@ struct ClaudeNativeState {
     /// written after the turn's first frame.
     #[serde(default)]
     context_breakdown_wanted: bool,
+    /// The context usage request this turn is waiting on.
+    #[serde(default)]
+    context_usage_request: Option<String>,
 }
 
 fn accept_input_receipt(previous: &str, next: &str) -> bool {
@@ -1472,19 +1477,14 @@ impl AgentAdapter for Claude {
         // modes. The application answers through its approval handler; an
         // application can take over a tool this way, such as CronCreate.
         if let Some(tools) = request.harness_options.get("permission_ask_tools") {
-            let rules: Vec<&str> = tools
-                .split(',')
-                .map(str::trim)
-                .filter(|rule| !rule.is_empty())
-                .collect();
-            if rules.is_empty() || rules.iter().any(|rule| rule.chars().any(char::is_control)) {
-                return Err(RuntimeError::InvalidRequest {
+            let rules = split_permission_rules(tools)
+                .filter(|rules| !rules.is_empty() && !tools.chars().any(char::is_control))
+                .ok_or_else(|| RuntimeError::InvalidRequest {
                     field: "harness_options.permission_ask_tools",
-                    message:
-                        "Claude permission ask rules must be a comma-separated list of tool rules"
-                            .into(),
-                });
-            }
+                    message: "Claude permission ask rules must be a comma-separated list of tool \
+                              rules with matching parentheses"
+                        .into(),
+                })?;
             settings.insert("permissions".into(), json!({ "ask": rules }));
         }
         if !settings.is_empty() {
@@ -1555,7 +1555,10 @@ impl AgentAdapter for Claude {
                 frame
                     .pointer("/response/request_id")
                     .and_then(Value::as_str)
-                    .map(|id| id == CONTEXT_USAGE_REQUEST_ID || id == SESSION_TITLE_REQUEST_ID)
+                    .map(|id| {
+                        id.starts_with(CONTEXT_USAGE_REQUEST_PREFIX)
+                            || id == SESSION_TITLE_REQUEST_ID
+                    })
             })
             .unwrap_or(false);
         if late_answer {
@@ -1586,8 +1589,10 @@ impl AgentAdapter for Claude {
         // this turn's message. A CLI without `get_context_usage` answers with
         // an error, which is ignored below.
         if std::mem::take(&mut native.context_breakdown_wanted) {
-            if let Some(frame) = context_usage_frame() {
+            let id = format!("{CONTEXT_USAGE_REQUEST_PREFIX}{}", new_message_uuid());
+            if let Some(frame) = context_usage_frame(&id) {
                 output.optional_writes.push(frame);
+                native.context_usage_request = Some(id);
             }
         }
         match value
@@ -2115,15 +2120,17 @@ impl AgentAdapter for Claude {
                             super::report_session_title(title, state, &mut output);
                         }
                     }
-                    // Only a successful report with a body is passed on; a
-                    // refusal leaves the host with its last one.
-                    Some(CONTEXT_USAGE_REQUEST_ID)
-                        if value.pointer("/response/subtype").and_then(Value::as_str)
-                            == Some("success") =>
-                    {
+                    // Only this turn's own answer counts: an earlier turn's
+                    // can arrive now, or be replayed from between turns. Only
+                    // a successful report with a body is passed on; a refusal
+                    // leaves the host with its last one.
+                    Some(id) if native.context_usage_request.as_deref() == Some(id) => {
+                        native.context_usage_request = None;
+                        let succeeded = value.pointer("/response/subtype").and_then(Value::as_str)
+                            == Some("success");
                         if let Some(report) = value
                             .pointer("/response/response")
-                            .filter(|report| report.is_object())
+                            .filter(|report| succeeded && report.is_object())
                         {
                             output.events.push(TurnEvent::ContextBreakdown {
                                 report: report.clone(),
@@ -2200,11 +2207,46 @@ impl AgentAdapter for Claude {
     }
 }
 
+/// Split comma-separated permission rules, keeping the commas inside a rule's
+/// parentheses, such as `Read(./2026,12.csv)`. A backslash escapes the next
+/// character, as in Claude's own rules. `None` when parentheses don't match:
+/// Claude would be given a rule that silently protects nothing.
+fn split_permission_rules(list: &str) -> Option<Vec<&str>> {
+    let mut rules = Vec::new();
+    let (mut start, mut depth, mut escaped) = (0, 0_usize, false);
+    for (index, character) in list.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                rules.push(&list[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    rules.push(&list[start..]);
+    Some(
+        rules
+            .into_iter()
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())
+            .collect(),
+    )
+}
+
 /// Claude's `get_context_usage` control request: the data behind `/context`.
-fn context_usage_frame() -> Option<Vec<u8>> {
+fn context_usage_frame(id: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&json!({
         "type": "control_request",
-        "request_id": CONTEXT_USAGE_REQUEST_ID,
+        "request_id": id,
         "request": { "subtype": "get_context_usage" }
     }))
     .ok()
@@ -4244,10 +4286,15 @@ setTimeout(() => {
             .iter()
             .map(|frame| serde_json::from_slice(frame).unwrap())
             .collect();
-        assert!(asked
-            .iter()
-            .any(|frame| frame["request_id"] == CONTEXT_USAGE_REQUEST_ID
-                && frame["request"]["subtype"] == "get_context_usage"));
+        let usage_id = |frames: &[serde_json::Value]| {
+            frames
+                .iter()
+                .find(|frame| frame["request"]["subtype"] == "get_context_usage")
+                .and_then(|frame| frame["request_id"].as_str())
+                .expect("asked for the context usage")
+                .to_owned()
+        };
+        let first_id = usage_id(&asked);
         // Asked once: later frames don't repeat it.
         let second = adapter
             .parse_line(
@@ -4259,7 +4306,7 @@ setTimeout(() => {
 
         let answered = adapter
             .parse_line(
-                &json!({"type":"control_response","response":{"subtype":"success","request_id":CONTEXT_USAGE_REQUEST_ID,"response":{"totalTokens":19720,"maxTokens":1_000_000,"categories":[{"id":"system_prompt","name":"System prompt","tokens":2685,"kind":"used"}]}}}).to_string(),
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":first_id,"response":{"totalTokens":19720,"maxTokens":1_000_000,"categories":[{"id":"system_prompt","name":"System prompt","tokens":2685,"kind":"used"}]}}}).to_string(),
                 &mut state,
             )
             .unwrap();
@@ -4268,10 +4315,34 @@ setTimeout(() => {
             [TurnEvent::ContextBreakdown { report }] if report["totalTokens"] == 19720
                 && report["categories"][0]["id"] == "system_prompt"
         ));
+
+        // The next turn asks with its own ID, so an answer to the first one
+        // that arrives late is not reported as the second turn's.
+        adapter.prepare_turn(&request, &mut state).unwrap();
+        let next: Vec<serde_json::Value> = adapter
+            .parse_line(
+                r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+                &mut state,
+            )
+            .unwrap()
+            .optional_writes
+            .iter()
+            .map(|frame| serde_json::from_slice(frame).unwrap())
+            .collect();
+        let second_id = usage_id(&next);
+        assert_ne!(first_id, second_id);
+        let late_report = adapter
+            .parse_line(
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":first_id,"response":{"totalTokens":1}}}).to_string(),
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(late_report.events, Vec::new());
+
         // A CLI without the request refuses it: nothing is reported.
         let refused = adapter
             .parse_line(
-                &json!({"type":"control_response","response":{"subtype":"error","request_id":CONTEXT_USAGE_REQUEST_ID,"error":"unsupported"}}).to_string(),
+                &json!({"type":"control_response","response":{"subtype":"error","request_id":second_id,"error":"unsupported"}}).to_string(),
                 &mut state,
             )
             .unwrap();
@@ -4283,7 +4354,7 @@ setTimeout(() => {
             json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}}).to_string()
         };
         assert!(matches!(
-            adapter.classify_idle_frame(&late(CONTEXT_USAGE_REQUEST_ID)),
+            adapter.classify_idle_frame(&late(&second_id)),
             IdleFrame::Background
         ));
         assert!(matches!(
@@ -4343,7 +4414,36 @@ setTimeout(() => {
         );
         assert_eq!(value["fastMode"], false);
 
-        for invalid in [" , ", "CronCreate\nBash"] {
+        for (rules, expected) in [
+            (
+                "Read(./reports/2026,12.csv), Bash(git push:*)",
+                json!(["Read(./reports/2026,12.csv)", "Bash(git push:*)"]),
+            ),
+            (
+                r"Read(./a\(1,2.csv),CronCreate",
+                json!([r"Read(./a\(1,2.csv)", "CronCreate"]),
+            ),
+        ] {
+            request
+                .harness_options
+                .insert("permission_ask_tools".into(), rules.into());
+            let command = adapter.command(&request).unwrap();
+            let settings = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--settings")
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(&settings[1].to_string_lossy()).unwrap();
+            assert_eq!(value["permissions"]["ask"], expected);
+        }
+
+        for invalid in [
+            " , ",
+            "CronCreate\nBash",
+            "Read(./a,b.csv",
+            "Read(./a), b.csv)",
+        ] {
             request
                 .harness_options
                 .insert("permission_ask_tools".into(), invalid.into());

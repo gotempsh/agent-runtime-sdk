@@ -1452,6 +1452,10 @@ fn retained_fingerprint_options(
         options.remove("permission_mode");
         options.remove("fast_mode");
     }
+    // Asks for one turn's report; the process is the same either way.
+    if provider == Provider::Claude {
+        options.remove("context_breakdown");
+    }
     if provider == Provider::Acp {
         options.remove("config");
     }
@@ -8755,6 +8759,20 @@ mod tests {
         let claude = retained_fingerprint_options(Provider::Claude, &options, true);
         assert!(!claude.contains_key("permission_mode") && !claude.contains_key("fast_mode"));
         assert!(claude.contains_key("config") && claude.contains_key("agent"));
+
+        // Asking for one turn's context report keeps the process; a changed
+        // approval rule is a launch setting and needs a new one.
+        let mut reported = options.clone();
+        reported.insert("context_breakdown".into(), "true".into());
+        assert_eq!(
+            retained_fingerprint_options(Provider::Claude, &reported, true),
+            claude
+        );
+        reported.insert("permission_ask_tools".into(), "CronCreate".into());
+        assert_ne!(
+            retained_fingerprint_options(Provider::Claude, &reported, true),
+            claude
+        );
 
         // Other providers are compared as given.
         assert_eq!(
