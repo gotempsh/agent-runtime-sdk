@@ -1268,6 +1268,10 @@ impl AgentAdapter for Claude {
             .is_some_and(|native| native.follow_up_active || native.awaiting_follow_up)
     }
 
+    fn retained_permission_mode(&self, state: &AdapterState) -> Option<PermissionMode> {
+        peek_native_state(state)?.effective_permission_mode.clone()
+    }
+
     fn retained_background_summary(&self, state: &AdapterState) -> Vec<String> {
         let Some(native) = peek_native_state(state) else {
             return Vec::new();
@@ -1399,13 +1403,7 @@ impl AgentAdapter for Claude {
             "--include-partial-messages".into(),
         ]);
         let permission = request.harness_options.get("permission_mode").map_or_else(
-            || match &request.permission_mode {
-                PermissionMode::Default => "manual",
-                PermissionMode::AcceptEdits => "acceptEdits",
-                PermissionMode::Plan => "plan",
-                PermissionMode::FullAccess => "bypassPermissions",
-                PermissionMode::Custom(value) => value,
-            },
+            || crate::runtime::claude_permission_mode_name(&request.permission_mode),
             String::as_str,
         );
         if ![

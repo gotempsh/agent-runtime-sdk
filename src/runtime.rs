@@ -376,18 +376,50 @@ pub(crate) fn claude_permission_mode(value: &str) -> crate::PermissionMode {
     }
 }
 
+/// Claude's own name for `mode`, as its `--permission-mode` takes it.
+pub(crate) fn claude_permission_mode_name(mode: &crate::PermissionMode) -> &str {
+    match mode {
+        crate::PermissionMode::Default => "manual",
+        crate::PermissionMode::AcceptEdits => "acceptEdits",
+        crate::PermissionMode::Plan => "plan",
+        crate::PermissionMode::FullAccess => "bypassPermissions",
+        crate::PermissionMode::Custom(value) => value,
+    }
+}
+
 /// What the process runs after a switch (`None` if unknown), and the control
 /// requests that make it.
 type ClaudeSettingsSwitch = (Option<ClaudeLiveSettings>, Vec<serde_json::Value>);
 
+/// Why Claude's settings were not switched.
+struct SwitchFailure {
+    /// Claude answered that it did not switch. Otherwise it may have.
+    refused: bool,
+    reason: String,
+}
+
+impl SwitchFailure {
+    fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            refused: false,
+            reason: reason.into(),
+        }
+    }
+}
+
 /// Tell the host that a continuation runs in `running`, the previous turn's
-/// permission mode. Claude is already answering and only this process has the
-/// answer, so it is read as it is.
+/// permission mode, or may do so when `running` is unknown. Claude is already
+/// answering and only this process has the answer, so it is read as it is.
 async fn report_kept_permission_mode(
     events: &dyn EventSink,
     running: Option<String>,
     reason: &str,
 ) -> Result<()> {
+    let kept = if running.is_some() {
+        "Claude kept"
+    } else {
+        "Claude may have kept"
+    };
     if let Some(mode) = running {
         events
             .emit(TurnEvent::PermissionModeChanged {
@@ -398,8 +430,8 @@ async fn report_kept_permission_mode(
     events
         .emit(TurnEvent::Warning {
             message: format!(
-                "Claude kept the previous turn's permission mode for this answer: it could \
-                 not switch ({reason})."
+                "{kept} the previous turn's permission mode for this answer: it could not \
+                 switch ({reason})."
             ),
         })
         .await
@@ -464,6 +496,21 @@ impl ClaudeProcessSettings {
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+    }
+
+    /// Record the mode Claude itself reported, which it can change on its own.
+    fn note_permission_mode(&self, reported: &crate::PermissionMode) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(current) = current.as_mut() else {
+            return;
+        };
+        let known = current.permission_mode.as_deref();
+        if known.map(claude_permission_mode).as_ref() != Some(reported) {
+            current.permission_mode = Some(claude_permission_mode_name(reported).to_owned());
+        }
     }
 
     /// The permission mode the process runs in, when known.
@@ -738,7 +785,7 @@ async fn switch_claude_settings(
     requests: Vec<serde_json::Value>,
     max_event_line_bytes: usize,
     unsolicited: &mut std::collections::VecDeque<String>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), SwitchFailure> {
     let mut pending = std::collections::BTreeSet::new();
     let mut frames = Vec::with_capacity(requests.len());
     for (index, request) in requests.into_iter().enumerate() {
@@ -749,59 +796,80 @@ async fn switch_claude_settings(
                 "request_id": request_id,
                 "request": request,
             }))
-            .map_err(|error| format!("could not encode the request: {error}"))?,
+            .map_err(|error| {
+                SwitchFailure::unknown(format!("could not encode the request: {error}"))
+            })?,
         );
         pending.insert(request_id);
     }
     let mut guard = process.io.lock().await;
     let io = guard
         .as_mut()
-        .ok_or_else(|| "the process is no longer running".to_owned())?;
-    let exchange = async {
-        write_provider_frames(provider, Some(&mut io.stdin), &frames, "settings switch")
+        .ok_or_else(|| SwitchFailure::unknown("the process is no longer running"))?;
+    let late = |_| SwitchFailure::unknown("Claude did not answer in time");
+    let deadline = tokio::time::Instant::now() + CLAUDE_SETTINGS_SWITCH_TIMEOUT;
+    tokio::time::timeout_at(
+        deadline,
+        write_provider_frames(provider, Some(&mut io.stdin), &frames, "settings switch"),
+    )
+    .await
+    .map_err(late)?
+    .map_err(|error| SwitchFailure::unknown(error.to_string()))?;
+    let unread = |error| SwitchFailure::unknown(format!("could not read Claude's answer: {error}"));
+    while !pending.is_empty() {
+        // Waiting for a frame to begin consumes nothing. One that has begun is
+        // read whole, so running out of time never leaves half of it behind.
+        tokio::time::timeout_at(deadline, io.reader.fill_buf())
             .await
-            .map_err(|error| error.to_string())?;
-        while !pending.is_empty() {
-            let line = read_bounded_retained_line(&mut io.reader, max_event_line_bytes)
-                .await
-                .map_err(|error| format!("could not read Claude's answer: {error}"))?
-                .ok_or_else(|| "Claude closed its output".to_owned())?;
-            let frame = serde_json::from_str::<serde_json::Value>(&line).ok();
-            let answer = frame.as_ref().and_then(|frame| {
-                let id = frame.pointer("/response/request_id")?.as_str()?;
-                pending.take(id).map(|_| frame)
-            });
-            if let Some(answer) = answer {
-                if answer
-                    .pointer("/response/subtype")
+            .map_err(late)?
+            .map_err(unread)?;
+        let line = tokio::time::timeout(
+            CLAUDE_SETTINGS_SWITCH_TIMEOUT,
+            read_bounded_retained_line(&mut io.reader, max_event_line_bytes),
+        )
+        .await
+        .map_err(late)?
+        .map_err(unread)?
+        .ok_or_else(|| SwitchFailure::unknown("Claude closed its output"))?;
+        let frame = serde_json::from_str::<serde_json::Value>(&line).ok();
+        let answer = frame.as_ref().and_then(|frame| {
+            let id = frame.pointer("/response/request_id")?.as_str()?;
+            pending.take(id).map(|_| frame)
+        });
+        if let Some(answer) = answer {
+            if answer
+                .pointer("/response/subtype")
+                .and_then(serde_json::Value::as_str)
+                != Some("success")
+            {
+                let error = answer
+                    .pointer("/response/error")
                     .and_then(serde_json::Value::as_str)
-                    != Some("success")
-                {
-                    let error = answer
-                        .pointer("/response/error")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("no reason given");
-                    return Err(error.chars().take(200).collect());
-                }
-            } else if process.handoff.pending() {
-                if park_frame(adapter, &process.handoff, provider, io, &line)
-                    .await
-                    .is_err()
-                {
-                    return Err("background output could not be read".to_owned());
-                }
-            } else {
-                unsolicited.push_back(line);
-                if unsolicited.len() > MAX_SWITCH_UNSOLICITED_FRAMES {
-                    return Err("Claude wrote more than expected while switching".to_owned());
-                }
+                    .unwrap_or("no reason given");
+                return Err(SwitchFailure {
+                    refused: true,
+                    reason: error.chars().take(200).collect(),
+                });
+            }
+        } else if process.handoff.pending() {
+            if park_frame(adapter, &process.handoff, provider, io, &line)
+                .await
+                .is_err()
+            {
+                return Err(SwitchFailure::unknown(
+                    "background output could not be read",
+                ));
+            }
+        } else {
+            unsolicited.push_back(line);
+            if unsolicited.len() > MAX_SWITCH_UNSOLICITED_FRAMES {
+                return Err(SwitchFailure::unknown(
+                    "Claude wrote more than expected while switching",
+                ));
             }
         }
-        Ok(())
-    };
-    tokio::time::timeout(CLAUDE_SETTINGS_SWITCH_TIMEOUT, exchange)
-        .await
-        .map_err(|_| "Claude did not answer in time".to_owned())?
+    }
+    Ok(())
 }
 
 struct RetainedCodexProcess {
@@ -951,6 +1019,15 @@ impl RetainedHandoff {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// The permission mode a parked provider last reported.
+    fn permission_mode(&self, adapter: &dyn AgentAdapter) -> Option<crate::PermissionMode> {
+        self.inherited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|state| adapter.retained_permission_mode(state))
     }
 
     fn take_inherited(&self) -> Option<AdapterState> {
@@ -5257,8 +5334,9 @@ impl AgentRuntime {
         };
 
         let mut settings_switch = None;
-        // Why a continuation can't run in its own permission mode.
-        let mut mode_kept_because = None;
+        // Why a continuation can't run in its own permission mode, and the mode
+        // it runs in, when known.
+        let mut mode_kept: Option<(String, Option<String>)> = None;
         // This turn on the process's own model, reasoning and auto-compaction
         // policy, when only those would replace a process that still runs
         // background work.
@@ -5281,13 +5359,19 @@ impl AgentRuntime {
                         // in this turn's permission mode; its other settings
                         // apply from the next prompt on.
                         let live = process.claude_settings.as_ref().zip(claude_live.as_ref());
+                        if let (Some((settings, _)), Some(reported)) =
+                            (live, process.handoff.permission_mode(adapter.as_ref()))
+                        {
+                            settings.note_permission_mode(&reported);
+                        }
                         let reuse = if request.continuation {
                             let switch = live.map_or(Ok(None), |(settings, (wanted, _))| {
                                 settings.permission_switch(wanted)
                             });
                             // The answer is never given up for its mode.
                             Ok(switch.unwrap_or_else(|reason| {
-                                mode_kept_because = Some(reason);
+                                let running = live.and_then(|(it, _)| it.permission_mode());
+                                mode_kept = Some((reason, running));
                                 None
                             }))
                         } else if process.fingerprint == fingerprint {
@@ -5429,24 +5513,24 @@ impl AgentRuntime {
             if let Some(candidate) = existing.clone() {
                 let claim = candidate.claim().await;
                 claimed_generation = claim;
-                if let (Some(_), Some(reason), Some(settings)) =
-                    (claim, &mode_kept_because, &candidate.claude_settings)
-                {
-                    report_kept_permission_mode(events, settings.permission_mode(), reason).await?;
-                }
                 if let (Some(generation), Some((target, requests)), Some(settings)) = (
                     claim,
                     settings_switch.take(),
                     candidate.claude_settings.as_ref(),
                 ) {
-                    events
-                        .emit(TurnEvent::ProviderProcessStatus {
-                            status: crate::ProviderProcessStatus::Checking,
-                            message: "Switching the retained Claude process to this turn's \
-                                      model, effort, Fast mode, ultracode and permission mode."
-                                .to_string(),
-                        })
-                        .await?;
+                    // Nothing may fail between a continuation's claim and its
+                    // cleanup: the process holds the only copy of the answer.
+                    if !request.continuation {
+                        events
+                            .emit(TurnEvent::ProviderProcessStatus {
+                                status: crate::ProviderProcessStatus::Checking,
+                                message: "Switching the retained Claude process to this turn's \
+                                          model, effort, Fast mode, ultracode and permission \
+                                          mode."
+                                    .to_string(),
+                            })
+                            .await?;
+                    }
                     let mut unsolicited = std::collections::VecDeque::new();
                     let switched = switch_claude_settings(
                         adapter.as_ref(),
@@ -5464,13 +5548,13 @@ impl AgentRuntime {
                             settings_switched = true;
                             prefetched_lines.extend(unsolicited);
                         }
-                        Err(reason) if request.continuation => {
-                            let running = settings.permission_mode();
+                        Err(failure) if request.continuation => {
+                            let running = settings.permission_mode().filter(|_| failure.refused);
+                            mode_kept = Some((failure.reason, running));
                             settings.set_current(None);
                             prefetched_lines.extend(unsolicited);
-                            report_kept_permission_mode(events, running, &reason).await?;
                         }
-                        Err(reason) => {
+                        Err(SwitchFailure { reason, .. }) => {
                             settings.set_current(None);
                             if let Some(tasks) =
                                 retained_background_tasks(adapter.as_ref(), &candidate)
@@ -5950,6 +6034,9 @@ impl AgentRuntime {
             events
                 .emit(TurnEvent::SettingsDeferred { change, tasks })
                 .await?;
+        }
+        if let Some((reason, running)) = mode_kept {
+            report_kept_permission_mode(events, running, &reason).await?;
         }
         let mut io_guard = retained.io.lock().await;
         let io = io_guard.as_mut().ok_or_else(|| RuntimeError::Protocol {
@@ -8338,6 +8425,19 @@ mod tests {
         assert_eq!(
             settings.permission_switch(&live(Some("sonnet"), None, "manual")),
             Ok(None)
+        );
+        // Claude left the mode it was given, such as by ending a plan.
+        settings.set_current(Some(live(None, None, "plan")));
+        settings.note_permission_mode(&crate::PermissionMode::Plan);
+        assert_eq!(
+            settings.permission_switch(&live(None, None, "plan")),
+            Ok(None)
+        );
+        settings.note_permission_mode(&crate::PermissionMode::Default);
+        assert_eq!(settings.permission_mode().as_deref(), Some("manual"));
+        assert_eq!(
+            settings.permission_switch(&live(None, None, "plan")),
+            Ok(Some((Some(live(None, None, "plan")), vec![mode("plan")])))
         );
         // Launched without it, Claude refuses bypass; the host is told.
         assert!(settings

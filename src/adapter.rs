@@ -641,6 +641,16 @@ pub trait AgentAdapter: Send + Sync {
         false
     }
 
+    /// The permission mode the provider last reported it works in.
+    ///
+    /// Read while a process is parked. The provider can change it on its own,
+    /// such as by leaving plan mode, so it is preferred over the mode the
+    /// runtime last set. The default `None` means it is not reported.
+    fn retained_permission_mode(&self, state: &AdapterState) -> Option<crate::PermissionMode> {
+        let _ = state;
+        None
+    }
+
     /// Provider ids of the background tasks
     /// [`retained_background_work`](Self::retained_background_work) reports
     /// as still running, for [`crate::AgentRuntime::parked_background_tasks`].
