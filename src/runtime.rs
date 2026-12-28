@@ -376,6 +376,35 @@ pub(crate) fn claude_permission_mode(value: &str) -> crate::PermissionMode {
     }
 }
 
+/// What the process runs after a switch (`None` if unknown), and the control
+/// requests that make it.
+type ClaudeSettingsSwitch = (Option<ClaudeLiveSettings>, Vec<serde_json::Value>);
+
+/// Tell the host that a continuation runs in `running`, the previous turn's
+/// permission mode. Claude is already answering and only this process has the
+/// answer, so it is read as it is.
+async fn report_kept_permission_mode(
+    events: &dyn EventSink,
+    running: Option<String>,
+    reason: &str,
+) -> Result<()> {
+    if let Some(mode) = running {
+        events
+            .emit(TurnEvent::PermissionModeChanged {
+                mode: claude_permission_mode(&mode),
+            })
+            .await?;
+    }
+    events
+        .emit(TurnEvent::Warning {
+            message: format!(
+                "Claude kept the previous turn's permission mode for this answer: it could \
+                 not switch ({reason})."
+            ),
+        })
+        .await
+}
+
 /// The Claude settings a retained process can switch in place between turns:
 /// model (`set_model`), effort, Fast mode and ultracode (`apply_flag_settings`)
 /// and permission mode (`set_permission_mode`). Changing anything else needs a new
@@ -453,17 +482,15 @@ impl ClaudeProcessSettings {
     /// Claude started the answer itself, in whatever mode the previous turn
     /// set, and a host may have narrowed or widened that turn alone. The
     /// model, effort and other settings wait for the next prompt: they don't
-    /// decide what the agent may do. `None` when there is nothing to switch,
-    /// or Claude cannot switch to that mode in place: the answer is never
-    /// given up for it.
+    /// decide what the agent may do. `Ok(None)` when there is nothing to
+    /// switch, and the reason when Claude cannot switch to that mode in place.
     fn permission_switch(
         &self,
         wanted: &ClaudeLiveSettings,
-    ) -> Option<(Option<ClaudeLiveSettings>, Vec<serde_json::Value>)> {
-        let mode = wanted.permission_mode.as_deref()?;
-        if mode == "bypassPermissions" && !self.bypass_allowed {
-            return None;
-        }
+    ) -> std::result::Result<Option<ClaudeSettingsSwitch>, String> {
+        let Some(mode) = wanted.permission_mode.as_deref() else {
+            return Ok(None);
+        };
         let mut target = self
             .current
             .lock()
@@ -471,12 +498,15 @@ impl ClaudeProcessSettings {
             .clone();
         if let Some(target) = &mut target {
             if target.permission_mode.as_deref() == Some(mode) {
-                return None;
+                return Ok(None);
             }
             target.permission_mode = Some(mode.to_owned());
         }
+        if mode == "bypassPermissions" && !self.bypass_allowed {
+            return Err("Claude was not started with full access allowed".to_owned());
+        }
         let request = serde_json::json!({"subtype": "set_permission_mode", "mode": mode});
-        Some((target, vec![request]))
+        Ok(Some((target, vec![request])))
     }
 
     /// The control requests that switch the process to `wanted`, or what
@@ -5227,6 +5257,8 @@ impl AgentRuntime {
         };
 
         let mut settings_switch = None;
+        // Why a continuation can't run in its own permission mode.
+        let mut mode_kept_because = None;
         // This turn on the process's own model, reasoning and auto-compaction
         // policy, when only those would replace a process that still runs
         // background work.
@@ -5250,8 +5282,13 @@ impl AgentRuntime {
                         // apply from the next prompt on.
                         let live = process.claude_settings.as_ref().zip(claude_live.as_ref());
                         let reuse = if request.continuation {
-                            Ok(live.and_then(|(settings, (wanted, _))| {
+                            let switch = live.map_or(Ok(None), |(settings, (wanted, _))| {
                                 settings.permission_switch(wanted)
+                            });
+                            // The answer is never given up for its mode.
+                            Ok(switch.unwrap_or_else(|reason| {
+                                mode_kept_because = Some(reason);
+                                None
                             }))
                         } else if process.fingerprint == fingerprint {
                             live.map_or(Ok(None), |(settings, (wanted, _))| {
@@ -5392,6 +5429,11 @@ impl AgentRuntime {
             if let Some(candidate) = existing.clone() {
                 let claim = candidate.claim().await;
                 claimed_generation = claim;
+                if let (Some(_), Some(reason), Some(settings)) =
+                    (claim, &mode_kept_because, &candidate.claude_settings)
+                {
+                    report_kept_permission_mode(events, settings.permission_mode(), reason).await?;
+                }
                 if let (Some(generation), Some((target, requests)), Some(settings)) = (
                     claim,
                     settings_switch.take(),
@@ -5422,29 +5464,11 @@ impl AgentRuntime {
                             settings_switched = true;
                             prefetched_lines.extend(unsolicited);
                         }
-                        // Claude is already answering, and only this process has
-                        // the answer: it is read in the mode it runs in.
                         Err(reason) if request.continuation => {
                             let running = settings.permission_mode();
                             settings.set_current(None);
                             prefetched_lines.extend(unsolicited);
-                            // The host asked for another mode; it is told
-                            // which one the answer was started in.
-                            if let Some(mode) = running {
-                                events
-                                    .emit(TurnEvent::PermissionModeChanged {
-                                        mode: claude_permission_mode(&mode),
-                                    })
-                                    .await?;
-                            }
-                            events
-                                .emit(TurnEvent::Warning {
-                                    message: format!(
-                                        "Claude kept the previous turn's permission mode for \
-                                         this answer: it could not switch ({reason})."
-                                    ),
-                                })
-                                .await?;
+                            report_kept_permission_mode(events, running, &reason).await?;
                         }
                         Err(reason) => {
                             settings.set_current(None);
@@ -8308,23 +8332,22 @@ mod tests {
         let settings = claude_process_settings(&["--permission-mode", "manual"]);
         assert_eq!(
             settings.permission_switch(&live(Some("sonnet"), Some("low"), "auto")),
-            Some((Some(live(None, None, "auto")), vec![mode("auto")])),
+            Ok(Some((Some(live(None, None, "auto")), vec![mode("auto")]))),
             "the model and effort wait for the next prompt"
         );
         assert_eq!(
             settings.permission_switch(&live(Some("sonnet"), None, "manual")),
-            None
+            Ok(None)
         );
-        // Launched without it, Claude refuses bypass: the answer goes on.
-        assert_eq!(
-            settings.permission_switch(&live(None, None, "bypassPermissions")),
-            None
-        );
+        // Launched without it, Claude refuses bypass; the host is told.
+        assert!(settings
+            .permission_switch(&live(None, None, "bypassPermissions"))
+            .is_err());
         // Unknown after a failed switch: the mode is sent, the rest stays unknown.
         settings.set_current(None);
         assert_eq!(
             settings.permission_switch(&live(None, None, "manual")),
-            Some((None, vec![mode("manual")]))
+            Ok(Some((None, vec![mode("manual")])))
         );
     }
 
