@@ -102,7 +102,10 @@ log('spawn')
 for line in sys.stdin:
  frame=json.loads(line)
  if frame.get('type')=='control_request':
-  log('probe')
+  log('probe',request=frame['request'])
+  if os.path.exists(RELEASE+'-refuse'):
+   emit({'type':'control_response','response':{'request_id':frame['request_id'],'subtype':'error','error':'not now'}})
+   continue
   emit({'type':'control_response','response':{'request_id':frame['request_id'],'subtype':'success','response':{}}})
  elif frame.get('type')=='user':
   prompt=frame['message']['content'][0]['text'];log('prompt',prompt=prompt)
@@ -1156,6 +1159,105 @@ async fn claude_answer_to_a_finished_shell_is_announced_and_continued() {
     assert_eq!(f.turn("two", "second").await.unwrap().text, "reply:second");
     assert_eq!(f.spawns().len(), 1, "{:?}", f.events());
     f.dispose().await;
+}
+
+fn auto_mode() -> PermissionMode {
+    PermissionMode::Custom("auto".into())
+}
+
+/// A shell started in auto mode ends after a turn narrowed to "ask before
+/// everything"; Claude then answers it on its own, and the host continues it
+/// in `mode`. Returns the settings the process was asked to switch to, and the
+/// continuation's events and result.
+async fn continue_after_a_narrowed_turn(
+    f: &Fixture,
+    mode: PermissionMode,
+    refuse: bool,
+) -> (Vec<serde_json::Value>, Vec<TurnEvent>, TurnResult) {
+    let mut follow_ups = f.runtime.subscribe_background_follow_ups();
+    let run = |input: TurnInput| async {
+        Running::new(f.handle.start_turn(input).await.unwrap())
+            .finish()
+            .await
+    };
+    let mut first = Fixture::input("one", "spawn-shell");
+    first.permission_mode = Some(auto_mode());
+    assert_eq!(run(first).await.1.unwrap().text, "SERVING");
+    f.wait_for_log("shell-start").await;
+    let mut narrowed = Fixture::input("two", "report");
+    narrowed.permission_mode = Some(PermissionMode::Default);
+    assert_eq!(run(narrowed).await.1.unwrap().text, "reply:report");
+
+    if refuse {
+        fs::write(f.dir.path().join("release-refuse"), b"").unwrap();
+    }
+    f.release_background();
+    tokio::time::timeout(Duration::from_secs(10), follow_ups.recv())
+        .await
+        .expect("Claude's answer must be announced")
+        .unwrap();
+    let mut continuation = Fixture::continuation("cont");
+    continuation.permission_mode = Some(mode);
+    continuation.model = Some("other-model".into());
+    let (events, result) = run(continuation).await;
+    let settings = f
+        .events()
+        .iter()
+        .map(|v| v["request"].clone())
+        .filter(|request| {
+            matches!(
+                request["subtype"].as_str(),
+                Some("set_model" | "apply_flag_settings" | "set_permission_mode")
+            )
+        })
+        .collect();
+    (settings, events, result.unwrap())
+}
+
+#[tokio::test]
+async fn claude_continuation_runs_in_its_own_permission_mode() {
+    let f = Fixture::new(true, Duration::from_secs(30)).await;
+    let (settings, _, result) = continue_after_a_narrowed_turn(&f, auto_mode(), false).await;
+    assert_eq!(result.text, "SHELL-FOLLOWUP");
+    // Narrowed for one turn, then back; the new model waits for a prompt.
+    let modes = ["manual", "auto"]
+        .map(|mode| serde_json::json!({"subtype": "set_permission_mode", "mode": mode}));
+    assert_eq!(settings, modes);
+    assert_eq!(f.spawns().len(), 1, "{:?}", f.events());
+    f.dispose().await;
+}
+
+#[tokio::test]
+async fn claude_continuation_keeps_its_answer_when_the_mode_cannot_switch() {
+    // Claude refuses the switch, or was not started with full access allowed
+    // and is never asked.
+    for (mode, refuse, requests) in [
+        (auto_mode(), true, 2),
+        (PermissionMode::FullAccess, false, 1),
+    ] {
+        let f = Fixture::new(true, Duration::from_secs(30)).await;
+        let (settings, events, result) = continue_after_a_narrowed_turn(&f, mode, refuse).await;
+        assert_eq!(result.text, "SHELL-FOLLOWUP");
+        assert_eq!(settings.len(), requests, "{settings:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::Warning { message } if message.contains("permission mode")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::PermissionModeChanged {
+                    mode: PermissionMode::Default
+                }
+            )),
+            "the host learns the mode the answer really runs in: {events:?}"
+        );
+        assert_eq!(f.spawns().len(), 1, "{:?}", f.events());
+        f.dispose().await;
+    }
 }
 
 #[tokio::test]

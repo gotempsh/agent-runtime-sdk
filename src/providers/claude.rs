@@ -597,16 +597,6 @@ fn interrupt_frame() -> Option<Vec<u8>> {
     .ok()
 }
 
-fn claude_permission_mode(value: &str) -> PermissionMode {
-    match value {
-        "default" | "manual" => PermissionMode::Default,
-        "acceptEdits" => PermissionMode::AcceptEdits,
-        "plan" => PermissionMode::Plan,
-        "bypassPermissions" => PermissionMode::FullAccess,
-        other => PermissionMode::Custom(other.to_string()),
-    }
-}
-
 fn reported_permission_mode(value: &Value) -> Option<PermissionMode> {
     [
         "permissionMode",
@@ -615,7 +605,7 @@ fn reported_permission_mode(value: &Value) -> Option<PermissionMode> {
     ]
     .into_iter()
     .find_map(|key| value.get(key).and_then(Value::as_str))
-    .map(claude_permission_mode)
+    .map(crate::runtime::claude_permission_mode)
 }
 
 fn change_permission_mode(
@@ -1276,6 +1266,10 @@ impl AgentAdapter for Claude {
     fn retained_follow_up_pending(&self, state: &AdapterState) -> bool {
         peek_native_state(state)
             .is_some_and(|native| native.follow_up_active || native.awaiting_follow_up)
+    }
+
+    fn retained_permission_mode(&self, state: &AdapterState) -> Option<PermissionMode> {
+        peek_native_state(state)?.effective_permission_mode.clone()
     }
 
     fn retained_background_summary(&self, state: &AdapterState) -> Vec<String> {

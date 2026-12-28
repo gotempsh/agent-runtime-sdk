@@ -7,6 +7,15 @@ Versioning and Keep a Changelog conventions.
 
 ### Fixed
 
+- A Claude continuation runs in the permission mode it asks for. Claude starts
+  that answer itself, and it kept the previous turn's mode: after a turn a host
+  narrowed to asking (`PermissionMode::Default`), an agent in auto mode asked
+  about every command. The mode is switched in place as the continuation claims
+  the process, and the answer is never given up for it; a refused switch is
+  reported as `TurnEvent::Warning`, with the mode the answer runs in as
+  `TurnEvent::PermissionModeChanged`. The model, effort and other settings still
+  apply from the next prompt.
+
 - A Claude turn in which a queued message was read now failed after Claude had
   answered: the stopped step's own result (`error_during_execution`,
   `terminal_reason: aborted_tools` or `aborted_streaming`) stayed as the turn's
