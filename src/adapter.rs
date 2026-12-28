@@ -643,9 +643,8 @@ pub trait AgentAdapter: Send + Sync {
 
     /// The permission mode the provider last reported it works in.
     ///
-    /// Read while a process is parked. The provider can change it on its own,
-    /// such as by leaving plan mode, so it is preferred over the mode the
-    /// runtime last set. The default `None` means it is not reported.
+    /// Read when a continuation could not switch it, to tell the host which mode
+    /// the answer runs in. The default `None` means it is not reported.
     fn retained_permission_mode(&self, state: &AdapterState) -> Option<crate::PermissionMode> {
         let _ = state;
         None

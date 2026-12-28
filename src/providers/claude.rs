@@ -1403,7 +1403,13 @@ impl AgentAdapter for Claude {
             "--include-partial-messages".into(),
         ]);
         let permission = request.harness_options.get("permission_mode").map_or_else(
-            || crate::runtime::claude_permission_mode_name(&request.permission_mode),
+            || match &request.permission_mode {
+                PermissionMode::Default => "manual",
+                PermissionMode::AcceptEdits => "acceptEdits",
+                PermissionMode::Plan => "plan",
+                PermissionMode::FullAccess => "bypassPermissions",
+                PermissionMode::Custom(value) => value,
+            },
             String::as_str,
         );
         if ![

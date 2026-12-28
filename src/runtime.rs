@@ -376,17 +376,6 @@ pub(crate) fn claude_permission_mode(value: &str) -> crate::PermissionMode {
     }
 }
 
-/// Claude's own name for `mode`, as its `--permission-mode` takes it.
-pub(crate) fn claude_permission_mode_name(mode: &crate::PermissionMode) -> &str {
-    match mode {
-        crate::PermissionMode::Default => "manual",
-        crate::PermissionMode::AcceptEdits => "acceptEdits",
-        crate::PermissionMode::Plan => "plan",
-        crate::PermissionMode::FullAccess => "bypassPermissions",
-        crate::PermissionMode::Custom(value) => value,
-    }
-}
-
 /// What the process runs after a switch (`None` if unknown), and the control
 /// requests that make it.
 type ClaudeSettingsSwitch = (Option<ClaudeLiveSettings>, Vec<serde_json::Value>);
@@ -395,6 +384,8 @@ type ClaudeSettingsSwitch = (Option<ClaudeLiveSettings>, Vec<serde_json::Value>)
 struct SwitchFailure {
     /// Claude answered that it did not switch. Otherwise it may have.
     refused: bool,
+    /// Claude stopped in the middle of a line, so nothing after it can be read.
+    unreadable: bool,
     reason: String,
 }
 
@@ -402,7 +393,16 @@ impl SwitchFailure {
     fn unknown(reason: impl Into<String>) -> Self {
         Self {
             refused: false,
+            unreadable: false,
             reason: reason.into(),
+        }
+    }
+
+    fn refused(reason: String) -> Self {
+        Self {
+            refused: true,
+            unreadable: false,
+            reason,
         }
     }
 }
@@ -412,7 +412,7 @@ impl SwitchFailure {
 /// answering and only this process has the answer, so it is read as it is.
 async fn report_kept_permission_mode(
     events: &dyn EventSink,
-    running: Option<String>,
+    running: Option<crate::PermissionMode>,
     reason: &str,
 ) -> Result<()> {
     let kept = if running.is_some() {
@@ -422,9 +422,7 @@ async fn report_kept_permission_mode(
     };
     if let Some(mode) = running {
         events
-            .emit(TurnEvent::PermissionModeChanged {
-                mode: claude_permission_mode(&mode),
-            })
+            .emit(TurnEvent::PermissionModeChanged { mode })
             .await?;
     }
     events
@@ -498,22 +496,7 @@ impl ClaudeProcessSettings {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
     }
 
-    /// Record the mode Claude itself reported, which it can change on its own.
-    fn note_permission_mode(&self, reported: &crate::PermissionMode) {
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = current.as_mut() else {
-            return;
-        };
-        let known = current.permission_mode.as_deref();
-        if known.map(claude_permission_mode).as_ref() != Some(reported) {
-            current.permission_mode = Some(claude_permission_mode_name(reported).to_owned());
-        }
-    }
-
-    /// The permission mode the process runs in, when known.
+    /// The permission mode last set, when known.
     fn permission_mode(&self) -> Option<String> {
         self.current
             .lock()
@@ -524,13 +507,14 @@ impl ClaudeProcessSettings {
     }
 
     /// The request that puts a continuation in the permission mode of
-    /// `wanted`, and what the process runs then (`None` if that is unknown).
+    /// `wanted`, and what the process runs then (`None` if that is unknown),
+    /// or the reason when Claude cannot switch to that mode in place.
     ///
     /// Claude started the answer itself, in whatever mode the previous turn
-    /// set, and a host may have narrowed or widened that turn alone. The
-    /// model, effort and other settings wait for the next prompt: they don't
-    /// decide what the agent may do. `Ok(None)` when there is nothing to
-    /// switch, and the reason when Claude cannot switch to that mode in place.
+    /// set, and a host may have narrowed or widened that turn alone. The mode
+    /// is always sent, even when it looks the same: Claude can change it on
+    /// its own, such as by ending a plan. The model, effort and other settings
+    /// wait for the next prompt: they don't decide what the agent may do.
     fn permission_switch(
         &self,
         wanted: &ClaudeLiveSettings,
@@ -538,19 +522,19 @@ impl ClaudeProcessSettings {
         let Some(mode) = wanted.permission_mode.as_deref() else {
             return Ok(None);
         };
+        if mode == "bypassPermissions" && !self.bypass_allowed {
+            if self.permission_mode().as_deref() == Some(mode) {
+                return Ok(None);
+            }
+            return Err("Claude was not started with full access allowed".to_owned());
+        }
         let mut target = self
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(target) = &mut target {
-            if target.permission_mode.as_deref() == Some(mode) {
-                return Ok(None);
-            }
             target.permission_mode = Some(mode.to_owned());
-        }
-        if mode == "bypassPermissions" && !self.bypass_allowed {
-            return Err("Claude was not started with full access allowed".to_owned());
         }
         let request = serde_json::json!({"subtype": "set_permission_mode", "mode": mode});
         Ok(Some((target, vec![request])))
@@ -817,8 +801,8 @@ async fn switch_claude_settings(
     .map_err(|error| SwitchFailure::unknown(error.to_string()))?;
     let unread = |error| SwitchFailure::unknown(format!("could not read Claude's answer: {error}"));
     while !pending.is_empty() {
-        // Waiting for a frame to begin consumes nothing. One that has begun is
-        // read whole, so running out of time never leaves half of it behind.
+        // Waiting for a frame to begin consumes nothing, so a late answer never
+        // leaves half a frame behind.
         tokio::time::timeout_at(deadline, io.reader.fill_buf())
             .await
             .map_err(late)?
@@ -828,7 +812,10 @@ async fn switch_claude_settings(
             read_bounded_retained_line(&mut io.reader, max_event_line_bytes),
         )
         .await
-        .map_err(late)?
+        .map_err(|_| SwitchFailure {
+            unreadable: true,
+            ..SwitchFailure::unknown("Claude stopped in the middle of a line")
+        })?
         .map_err(unread)?
         .ok_or_else(|| SwitchFailure::unknown("Claude closed its output"))?;
         let frame = serde_json::from_str::<serde_json::Value>(&line).ok();
@@ -846,10 +833,7 @@ async fn switch_claude_settings(
                     .pointer("/response/error")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("no reason given");
-                return Err(SwitchFailure {
-                    refused: true,
-                    reason: error.chars().take(200).collect(),
-                });
+                return Err(SwitchFailure::refused(error.chars().take(200).collect()));
             }
         } else if process.handoff.pending() {
             if park_frame(adapter, &process.handoff, provider, io, &line)
@@ -1019,15 +1003,6 @@ impl RetainedHandoff {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-    }
-
-    /// The permission mode a parked provider last reported.
-    fn permission_mode(&self, adapter: &dyn AgentAdapter) -> Option<crate::PermissionMode> {
-        self.inherited
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(|state| adapter.retained_permission_mode(state))
     }
 
     fn take_inherited(&self) -> Option<AdapterState> {
@@ -5334,9 +5309,9 @@ impl AgentRuntime {
         };
 
         let mut settings_switch = None;
-        // Why a continuation can't run in its own permission mode, and the mode
-        // it runs in, when known.
-        let mut mode_kept: Option<(String, Option<String>)> = None;
+        // Why a continuation can't run in its own permission mode.
+        let mut mode_kept: Option<SwitchFailure> = None;
+        let mut mode_running = None;
         // This turn on the process's own model, reasoning and auto-compaction
         // policy, when only those would replace a process that still runs
         // background work.
@@ -5359,19 +5334,13 @@ impl AgentRuntime {
                         // in this turn's permission mode; its other settings
                         // apply from the next prompt on.
                         let live = process.claude_settings.as_ref().zip(claude_live.as_ref());
-                        if let (Some((settings, _)), Some(reported)) =
-                            (live, process.handoff.permission_mode(adapter.as_ref()))
-                        {
-                            settings.note_permission_mode(&reported);
-                        }
                         let reuse = if request.continuation {
                             let switch = live.map_or(Ok(None), |(settings, (wanted, _))| {
                                 settings.permission_switch(wanted)
                             });
                             // The answer is never given up for its mode.
                             Ok(switch.unwrap_or_else(|reason| {
-                                let running = live.and_then(|(it, _)| it.permission_mode());
-                                mode_kept = Some((reason, running));
+                                mode_kept = Some(SwitchFailure::refused(reason));
                                 None
                             }))
                         } else if process.fingerprint == fingerprint {
@@ -5549,9 +5518,19 @@ impl AgentRuntime {
                             prefetched_lines.extend(unsolicited);
                         }
                         Err(failure) if request.continuation => {
-                            let running = settings.permission_mode().filter(|_| failure.refused);
-                            mode_kept = Some((failure.reason, running));
-                            settings.set_current(None);
+                            if failure.unreadable {
+                                supervisor.remove_if_same(runtime_id, &candidate).await;
+                                candidate.terminate().await?;
+                                return Err(RuntimeError::Protocol {
+                                    provider,
+                                    message: failure.reason,
+                                });
+                            }
+                            // What a refusal leaves in place is still known.
+                            if !failure.refused {
+                                settings.set_current(None);
+                            }
+                            mode_kept = Some(failure);
                             prefetched_lines.extend(unsolicited);
                         }
                         Err(SwitchFailure { reason, .. }) => {
@@ -5604,6 +5583,16 @@ impl AgentRuntime {
                 // by construction, so it skips the probe.
                 inherited_state =
                     claimed_generation.and_then(|_| candidate.handoff.take_inherited());
+                // The process is claimed: this is the mode it answers in.
+                if mode_kept.as_ref().is_some_and(|failure| failure.refused) {
+                    mode_running = inherited_state
+                        .as_ref()
+                        .and_then(|state| adapter.retained_permission_mode(state))
+                        .or_else(|| {
+                            let mode = candidate.claude_settings.as_ref()?.permission_mode()?;
+                            Some(claude_permission_mode(&mode))
+                        });
+                }
                 if inherited_state.is_some() {
                     parked_output = candidate.handoff.take_parked();
                 }
@@ -6035,8 +6024,8 @@ impl AgentRuntime {
                 .emit(TurnEvent::SettingsDeferred { change, tasks })
                 .await?;
         }
-        if let Some((reason, running)) = mode_kept {
-            report_kept_permission_mode(events, running, &reason).await?;
+        if let Some(failure) = mode_kept {
+            report_kept_permission_mode(events, mode_running, &failure.reason).await?;
         }
         let mut io_guard = retained.io.lock().await;
         let io = io_guard.as_mut().ok_or_else(|| RuntimeError::Protocol {
@@ -8423,27 +8412,18 @@ mod tests {
             "the model and effort wait for the next prompt"
         );
         assert_eq!(
-            settings.permission_switch(&live(Some("sonnet"), None, "manual")),
-            Ok(None)
-        );
-        // Claude left the mode it was given, such as by ending a plan.
-        settings.set_current(Some(live(None, None, "plan")));
-        settings.note_permission_mode(&crate::PermissionMode::Plan);
-        assert_eq!(
-            settings.permission_switch(&live(None, None, "plan")),
-            Ok(None)
-        );
-        settings.note_permission_mode(&crate::PermissionMode::Default);
-        assert_eq!(settings.permission_mode().as_deref(), Some("manual"));
-        assert_eq!(
-            settings.permission_switch(&live(None, None, "plan")),
-            Ok(Some((Some(live(None, None, "plan")), vec![mode("plan")])))
+            settings.permission_switch(&live(None, None, "manual")),
+            Ok(Some((
+                Some(live(None, None, "manual")),
+                vec![mode("manual")]
+            ))),
+            "sent again: Claude may have left the mode it was given"
         );
         // Launched without it, Claude refuses bypass; the host is told.
         assert!(settings
             .permission_switch(&live(None, None, "bypassPermissions"))
             .is_err());
-        // Unknown after a failed switch: the mode is sent, the rest stays unknown.
+        // Unknown after a failed switch: the rest stays unknown.
         settings.set_current(None);
         assert_eq!(
             settings.permission_switch(&live(None, None, "manual")),
