@@ -597,16 +597,6 @@ fn interrupt_frame() -> Option<Vec<u8>> {
     .ok()
 }
 
-fn claude_permission_mode(value: &str) -> PermissionMode {
-    match value {
-        "default" | "manual" => PermissionMode::Default,
-        "acceptEdits" => PermissionMode::AcceptEdits,
-        "plan" => PermissionMode::Plan,
-        "bypassPermissions" => PermissionMode::FullAccess,
-        other => PermissionMode::Custom(other.to_string()),
-    }
-}
-
 fn reported_permission_mode(value: &Value) -> Option<PermissionMode> {
     [
         "permissionMode",
@@ -615,7 +605,7 @@ fn reported_permission_mode(value: &Value) -> Option<PermissionMode> {
     ]
     .into_iter()
     .find_map(|key| value.get(key).and_then(Value::as_str))
-    .map(claude_permission_mode)
+    .map(crate::runtime::claude_permission_mode)
 }
 
 fn change_permission_mode(

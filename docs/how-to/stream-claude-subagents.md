@@ -202,6 +202,8 @@ A turn may change the model, effort, Fast mode (`harness_options.fast_mode`),
 ultracode (reasoning `ultracode`, on or off) or permission mode: the retained
 Claude process switches them in place (`set_model`, `apply_flag_settings`,
 `set_permission_mode`) before the prompt, and background work keeps running.
+A continuation, which streams an answer Claude started on its own, switches
+only the permission mode; the rest waits for the next prompt.
 So a turn on another effort after a workflow started under ultracode does not
 stop the workflow. Leaving ultracode on a process launched with it sets
 `ultracode: false`, because clearing the setting would keep the launch value;
